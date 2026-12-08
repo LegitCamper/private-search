@@ -5,6 +5,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Deserialize;
 
 #[derive(Clone)]
 pub struct Brave;
@@ -18,6 +19,126 @@ impl EngineInfo for Brave {
 /// Results per `offset` increment on Brave's web results page — confirmed
 /// empirically, not documented by Brave.
 const BRAVE_RESULTS_PER_PAGE: usize = 20;
+
+fn api_key() -> Option<String> {
+    std::env::var("BRAVE_SEARCH_API_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+}
+
+fn api_request(
+    path: &str,
+    key: &str,
+    query: &str,
+    start: usize,
+    count: usize,
+) -> Result<reqwest::RequestBuilder, EngineError> {
+    let mut token = reqwest::header::HeaderValue::from_str(key)
+        .map_err(|_| EngineError::ParseError("invalid BRAVE_SEARCH_API_KEY header".into()))?;
+    token.set_sensitive(true);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(EngineError::ReqwestError)?;
+    let request = client
+        .get(format!("https://api.search.brave.com/res/v1/{path}/search"))
+        .header("Accept", "application/json")
+        .header("X-Subscription-Token", token)
+        .query(&[("q", query.to_owned()), ("count", count.to_string())]);
+    Ok(if path == "web" {
+        request.query(&[("offset", start / BRAVE_RESULTS_PER_PAGE)])
+    } else {
+        request
+    })
+}
+
+async fn api_body(request: reqwest::RequestBuilder) -> Result<String, EngineError> {
+    let response = request.send().await.map_err(EngineError::ReqwestError)?;
+    let status = response.status();
+    let body = body_or_block(response, "Brave").await?;
+    if !status.is_success() {
+        return Err(EngineError::ParseError(format!(
+            "Brave API returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+    Ok(body)
+}
+
+#[derive(Deserialize)]
+struct ApiWebResponse {
+    #[serde(rename = "type")]
+    kind: String,
+    web: Option<ApiWebResults>,
+}
+
+#[derive(Deserialize)]
+struct ApiWebResults {
+    results: Vec<ApiWebResult>,
+}
+
+#[derive(Deserialize)]
+struct ApiWebResult {
+    url: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+}
+
+fn parse_api_search(body: &str) -> Result<Vec<RawResult>, EngineError> {
+    let response: ApiWebResponse = serde_json::from_str(body)
+        .map_err(|_| EngineError::ParseError("invalid Brave web API response".into()))?;
+    if response.kind != "search" {
+        return Err(EngineError::ParseError(
+            "unexpected Brave web API response type".into(),
+        ));
+    }
+    Ok(response
+        .web
+        .map(|web| web.results)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|result| RawResult {
+            url: result.url,
+            title: result.title,
+            description: scraper::Html::parse_fragment(&result.description)
+                .root_element()
+                .text()
+                .collect(),
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct ApiImageResponse {
+    results: Vec<ApiImage>,
+}
+
+#[derive(Deserialize)]
+struct ApiImage {
+    title: String,
+    thumbnail: ApiThumbnail,
+}
+
+#[derive(Deserialize)]
+struct ApiThumbnail {
+    src: String,
+}
+
+fn parse_api_images(body: &str) -> Result<Vec<RawImage>, EngineError> {
+    let response: ApiImageResponse = serde_json::from_str(body)
+        .map_err(|_| EngineError::ParseError("invalid Brave image API response".into()))?;
+    Ok(response
+        .results
+        .into_iter()
+        .map(|image| RawImage {
+            url: image.thumbnail.src,
+            title: image.title,
+        })
+        .collect())
+}
 
 fn build_search_url(query: &str, start: usize) -> String {
     let page = start / BRAVE_RESULTS_PER_PAGE;
@@ -59,6 +180,12 @@ impl SearchEngine for Brave {
         start: usize,
         _count: usize,
     ) -> Result<Vec<RawResult>, EngineError> {
+        if let Some(key) = api_key() {
+            if start / BRAVE_RESULTS_PER_PAGE > 9 {
+                return Ok(Vec::new());
+            }
+            return parse_api_search(&api_body(api_request("web", &key, query, start, 20)?).await?);
+        }
         let url = build_search_url(query, start);
         proxy::race(
             Plan {
@@ -96,26 +223,39 @@ pub fn parse_search_response(html: &str) -> Result<Vec<RawResult>, EngineError> 
     // web hits are `data-type="web"`, which also excludes `cluster`/news/
     // video rollup blocks (the old markup's `#results` wrapper and
     // `.standalone` class are gone).
-    Ok(parse_search(
+    let results = parse_search(
         html,
         r#".snippet[data-pos][data-type="web"]"#,
         ".title",
         "a",
         ".generic-snippet, .video-snippet > .snippet-description",
-    ))
+    );
+    Ok(results
+        .into_iter()
+        .map(|mut result| {
+            if result.url.starts_with("/go/v1/") {
+                result.url.insert_str(0, "https://search.brave.com");
+            }
+            result
+        })
+        .collect())
 }
 
 #[async_trait]
 impl ImageEngine for Brave {
-    /// `start`/`count` are unused: Brave's static image page always returns
-    /// the same first batch, since deeper pages load via a signed,
-    /// session-bound API this doesn't replicate.
+    /// Both the static page and the image API provide a single batch.
     async fn search_images(
         &self,
         query: &str,
-        _start: usize,
+        start: usize,
         _count: usize,
     ) -> Result<Vec<RawImage>, EngineError> {
+        if start > 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(key) = api_key() {
+            return parse_api_images(&api_body(api_request("images", &key, query, 0, 100)?).await?);
+        }
         let url = build_image_search_url(query);
         proxy::race(
             Plan {
@@ -167,6 +307,71 @@ pub fn parse_image_response(html: &str) -> Result<Vec<RawImage>, EngineError> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[tokio::test]
+    async fn image_pagination_does_not_refetch_the_first_page() {
+        assert!(Brave.search_images("cats", 1, 25).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn api_request_encodes_query_keeps_token_out_of_url_and_pages_correctly() {
+        let request = api_request("web", "test-token", "cats & dogs", 40, 20)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.url().host_str(), Some("api.search.brave.com"));
+        assert!(
+            request
+                .url()
+                .query_pairs()
+                .any(|(key, value)| key == "offset" && value == "2")
+        );
+        assert!(
+            request
+                .url()
+                .query_pairs()
+                .any(|(key, value)| key == "q" && value == "cats & dogs")
+        );
+        assert!(!request.url().as_str().contains("test-token"));
+        assert!(request.headers()["X-Subscription-Token"].is_sensitive());
+        let image = api_request("images", "test-token", "cats", 0, 100)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!image.url().query_pairs().any(|(key, _)| key == "offset"));
+        assert!(api_request("web", "invalid\nkey", "cats", 0, 20).is_err());
+    }
+
+    #[test]
+    fn web_api_response_preserves_rank_and_removes_snippet_markup() {
+        let rows = parse_api_search(r#"{"type":"search","web":{"results":[
+            {"url":"https://example.com/first","title":"First","description":"A <strong>cat</strong> &amp; dog"},
+            {"url":"https://example.com/second","title":"Second"}
+        ]}}"#).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].description, "A cat & dog");
+        assert_eq!(rows[1].description, "");
+        assert!(parse_api_search(r#"{"type":"search"}"#).unwrap().is_empty());
+        for body in [
+            "{}",
+            r#"{"type":"ErrorResponse"}"#,
+            r#"{"type":"search","web":{}}"#,
+        ] {
+            assert!(parse_api_search(body).is_err());
+        }
+    }
+
+    #[test]
+    fn image_api_uses_thumbnail_not_publisher_url() {
+        let rows = parse_api_images(
+            r#"{"results":[{"url":"https://publisher.example/page","title":"Cat",
+            "thumbnail":{"src":"https://imgs.search.brave.com/cat"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(rows[0].url, "https://imgs.search.brave.com/cat");
+        assert!(parse_api_images(r#"{"results":[]}"#).unwrap().is_empty());
+        assert!(parse_api_images(r#"{"error":"unavailable"}"#).is_err());
+    }
 
     #[test]
     fn filtered_pages_advance_by_upstream_page_not_parsed_count() {
@@ -304,6 +509,17 @@ mod test {
             <div class="image-metadata-title">Ferris the Crab</div>
         </div>
     "#;
+
+    #[test]
+    fn relative_brave_redirects_use_braves_origin_not_the_local_app() {
+        let html = SEARCH_FIXTURE.replace("https://example.com/rust", "/go/v1/opaque-token");
+        let results = parse_search_response(&html).unwrap();
+        assert_eq!(
+            results[0].url,
+            "https://search.brave.com/go/v1/opaque-token"
+        );
+        assert_eq!(results[1].url, "https://example.com/video");
+    }
 
     #[test]
     fn parse_image_response_extracts_images() {

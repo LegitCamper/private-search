@@ -19,12 +19,14 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 mod brave;
+mod commons;
 mod duckduckgo;
 pub mod proxy;
 pub mod sites;
 mod wiby;
 
 pub use brave::Brave;
+pub use commons::WikimediaCommons;
 pub use duckduckgo::DuckDuckGo;
 pub use sites::*;
 pub use wiby::Wiby;
@@ -177,6 +179,10 @@ pub trait SearchEngine: EngineInfo + Clone + Send {
 
 #[async_trait]
 pub trait ImageEngine: EngineInfo + Clone + Send {
+    fn next_image_start(&self, start: usize, result_count: usize) -> usize {
+        start.saturating_add(result_count)
+    }
+
     /// See [`SearchEngine::search_results`] — same paging contract.
     async fn search_images(
         &self,

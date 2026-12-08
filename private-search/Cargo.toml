@@ -8,3 +8,4 @@ rocket = { version = "0.5.1", features = ["json"] }
 rocket_dyn_templates = { version = "0.2.0", features = ["handlebars"] }
 private-search-engines = { path = "../engines" }
 log = "0.4"
+reqwest = { version = "0.12.24", features = ["stream"] }

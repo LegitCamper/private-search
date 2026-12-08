@@ -33,7 +33,7 @@ use search_cache::{
 use search_engines::{
     ArchWiki, Brave, Codeberg, CratesIo, DockerHub, DuckDuckGo, EngineInfo, GitHub, GitLab, GoPkg,
     HackerNews, HexPm, ImageEngine, Lobsters, MavenCentral, Mdn, NixPackages, Npm, NuGet,
-    Packagist, PyPi, RubyGems, SearchEngine, StackExchange, Wiby, Wikipedia,
+    Packagist, PyPi, RubyGems, SearchEngine, StackExchange, Wiby, WikimediaCommons, Wikipedia,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -158,6 +158,7 @@ async fn wait_for_engine(engine: &'static str) -> Result<(), String> {
     static BRAVE: OnceLock<tokio::sync::Mutex<tokio::time::Instant>> = OnceLock::new();
     static DUCKDUCKGO: OnceLock<tokio::sync::Mutex<tokio::time::Instant>> = OnceLock::new();
     static WIBY: OnceLock<tokio::sync::Mutex<tokio::time::Instant>> = OnceLock::new();
+    static COMMONS: OnceLock<tokio::sync::Mutex<tokio::time::Instant>> = OnceLock::new();
     if let Some(remaining) = cooldown_remaining(engine) {
         return Err(format!(
             "retry in {}s",
@@ -168,6 +169,7 @@ async fn wait_for_engine(engine: &'static str) -> Result<(), String> {
         "Brave" => &BRAVE,
         "DuckDuckGo" => &DUCKDUCKGO,
         "Wiby" => &WIBY,
+        "Wikimedia Commons" => &COMMONS,
         _ => return Ok(()),
     };
     tokio::time::timeout(
@@ -778,6 +780,10 @@ where
         self.0.name()
     }
 
+    fn next_start(&self, start: usize, result_count: usize) -> usize {
+        self.0.next_image_start(start, result_count)
+    }
+
     async fn wait_ready(&self) -> Result<(), String> {
         wait_for_engine(self.name()).await
     }
@@ -981,23 +987,26 @@ impl SearchProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageEngines {
     Brave,
+    WikimediaCommons,
 }
 
 impl ImageEngines {
     /// Every known image-search engine; the default set for [`ImageSearchBuilder`].
     pub fn all() -> Vec<Self> {
-        vec![Self::Brave]
+        vec![Self::Brave, Self::WikimediaCommons]
     }
 
     fn name(self) -> &'static str {
         match self {
             Self::Brave => Brave.name(),
+            Self::WikimediaCommons => WikimediaCommons.name(),
         }
     }
 
     fn source(self) -> Arc<dyn EngineSource<CachedImage>> {
         match self {
             Self::Brave => Arc::new(ImageSource(Brave)),
+            Self::WikimediaCommons => Arc::new(ImageSource(WikimediaCommons)),
         }
     }
 }
@@ -1894,6 +1903,20 @@ mod test {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), engines.len());
+    }
+
+    #[test]
+    fn images_have_an_independent_source_with_its_own_page_cursor() {
+        let sources: Vec<_> = ImageEngines::all()
+            .into_iter()
+            .map(ImageEngines::source)
+            .collect();
+        assert_eq!(sources.len(), 2);
+        let commons = sources
+            .iter()
+            .find(|source| source.name() == "Wikimedia Commons")
+            .unwrap();
+        assert_eq!(commons.next_start(20, 3), 40);
     }
 
     #[test]

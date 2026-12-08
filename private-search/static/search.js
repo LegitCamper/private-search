@@ -22,6 +22,7 @@ const numSearchSkels = 10;
 const numImageSkels = 25;
 
 const CONSECUTIVE_FAILURES_BEFORE_BANNER = 3;
+const STREAM_IDLE_TIMEOUT_MS = 45000;
 
 // How close to the end of the results the user has to get before the next page
 // starts loading.
@@ -216,8 +217,14 @@ async function streamResults(query) {
 
   let receivedTerminal = false;
   let reader;
+  let idleTimer;
+  const resetIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => requestController?.abort(), STREAM_IDLE_TIMEOUT_MS);
+  };
 
   try {
+    resetIdleTimer();
     const res = await fetch(`/query/stream?${params}`, { signal: requestController.signal });
     if (!res.ok) {
       scheduleRetry(query, res.status, await describeError(res), retryAfterMs(res.headers.get("Retry-After")));
@@ -278,6 +285,7 @@ async function streamResults(query) {
     while (!receivedTerminal) {
       const { done, value } = await reader.read();
       if (done) break;
+      resetIdleTimer();
       parser.feed(decoder.decode(value, { stream: true }));
     }
 
@@ -295,6 +303,7 @@ async function streamResults(query) {
       scheduleRetry(query, 0, "network error");
     }
   } finally {
+    clearTimeout(idleTimer);
     if (reader) reader.cancel().catch(() => {});
     requestController = null;
     batchLoading = false;
@@ -350,12 +359,14 @@ function renderSearchResult(skeleton, result, cached) {
 
 function renderImageResult(skeleton, result, cached) {
   const href = url(result.url);
+  const thumbnail = `/thumbnail?url=${encodeURIComponent(result.url)}`;
 
   skeleton.innerHTML = `
     <a href="${href}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(result.title || "Open image")}">
-      <img data-src="${href}" class="image-thumb" alt="${escapeHtml(result.title || "Search image")}" hidden decoding="async" referrerpolicy="no-referrer">
+      <img src="${escapeHtml(thumbnail)}" class="image-thumb" alt="${escapeHtml(result.title || "Search image")}" loading="lazy" decoding="async" referrerpolicy="no-referrer" width="300" height="200">
     </a>
-    <button type="button" class="load-image">Load external image</button>
+    <button type="button" class="load-image" hidden>Retry preview</button>
+    <span class="image-error" role="status" hidden>Preview unavailable. Open image to view source.</span>
 
     <figcaption>
       <div class="image-title">${escapeHtml(result.title || "")}</div>
@@ -367,11 +378,19 @@ function renderImageResult(skeleton, result, cached) {
   `;
 
   skeleton.className = "image-result";
-  skeleton.querySelector(".load-image").addEventListener("click", (event) => {
-    const image = skeleton.querySelector("img");
-    image.src = image.dataset.src;
+  const image = skeleton.querySelector("img");
+  const retry = skeleton.querySelector(".load-image");
+  const error = skeleton.querySelector(".image-error");
+  image.addEventListener("error", () => {
+    image.hidden = true;
+    retry.hidden = false;
+    error.hidden = false;
+  });
+  retry.addEventListener("click", () => {
+    retry.hidden = true;
+    error.hidden = true;
     image.hidden = false;
-    event.currentTarget.remove();
+    image.src = thumbnail;
   });
 }
 

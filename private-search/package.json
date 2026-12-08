@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test static/*.test.js"
+    "test": "node --test static/*.test.js",
+    "test:live": "node scripts/live-test.mjs"
   }
 }

@@ -16,11 +16,12 @@ use rocket::{
 use rocket_dyn_templates::{Template, context};
 
 use private_search_engines::{
-    FetchError, ImageEngines, ImageResult, ImageSearchBuilder, SearchBuilder, SearchProfile,
-    SearchResponse, SearchResult, SearchStream, SequencedStreamEvent, StreamEvent, init_db,
+    FetchError, ImageResult, ImageSearchBuilder, SearchBuilder, SearchProfile, SearchResponse,
+    SearchResult, SearchStream, SequencedStreamEvent, StreamEvent, init_db,
 };
 
 mod rate_limit;
+mod thumbnail;
 use rate_limit::{RateLimited, RateLimiter};
 
 #[macro_use]
@@ -85,10 +86,19 @@ fn build_rocket() -> Rocket<Build> {
     }
     rocket
         .manage(RateLimiter::default())
+        .manage(thumbnail::client())
         .mount("/static", FileServer::from(static_dir))
         .mount(
             "/",
-            routes![index, empty_search, search, query, query_stream, health],
+            routes![
+                index,
+                empty_search,
+                search,
+                query,
+                query_stream,
+                health,
+                thumbnail::thumbnail
+            ],
         )
 }
 
@@ -379,7 +389,6 @@ async fn query(
             .await
             .map(QueryResults::Programming),
         "Images" | "images" => ImageSearchBuilder::new(query)
-            .engine(ImageEngines::Brave)
             .start(start)
             .count(count)
             .search()
@@ -537,7 +546,6 @@ async fn query_stream(
         }
         "Images" | "images" => {
             let stream = ImageSearchBuilder::new(query)
-                .engine(ImageEngines::Brave)
                 .start(start)
                 .count(count)
                 .order_token(order)

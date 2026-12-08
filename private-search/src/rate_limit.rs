@@ -142,6 +142,27 @@ fn client_key(req: &Request<'_>, limiter: &RateLimiter) -> Option<IpAddr> {
 /// exceeds [`MAX_REQUESTS_PER_WINDOW`] in a rolling [`WINDOW`].
 pub struct RateLimited;
 
+pub struct ThumbnailRateLimited;
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ThumbnailRateLimited {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
+        static LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+        let Some(search_limiter) = req.rocket().state::<RateLimiter>() else {
+            return Outcome::Error((Status::InternalServerError, ()));
+        };
+        let ip = client_key(req, search_limiter).unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
+        let limiter = LIMITER.get_or_init(|| RateLimiter::new(WINDOW, 240));
+        if limiter.allow(ip) {
+            Outcome::Success(ThumbnailRateLimited)
+        } else {
+            Outcome::Error((Status::TooManyRequests, ()))
+        }
+    }
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for RateLimited {
     type Error = ();
@@ -172,6 +193,33 @@ mod test {
     #[rocket::get("/limited")]
     fn limited(_limit: RateLimited) -> &'static str {
         "ok"
+    }
+
+    #[rocket::get("/thumbnail")]
+    fn thumbnail(_limit: ThumbnailRateLimited) -> &'static str {
+        "image"
+    }
+
+    #[rocket::async_test]
+    async fn thumbnails_do_not_spend_search_request_quota() {
+        let client = rocket::local::asynchronous::Client::tracked(
+            rocket::build()
+                .manage(RateLimiter::new(WINDOW, 1))
+                .mount("/", rocket::routes![limited, thumbnail]),
+        )
+        .await
+        .unwrap();
+        for _ in 0..40 {
+            assert_eq!(
+                client.get("/thumbnail").dispatch().await.status(),
+                Status::Ok
+            );
+        }
+        assert_eq!(client.get("/limited").dispatch().await.status(), Status::Ok);
+        assert_eq!(
+            client.get("/limited").dispatch().await.status(),
+            Status::TooManyRequests
+        );
     }
 
     #[rocket::async_test]

@@ -17,9 +17,23 @@ docker run -d \
 
 http://localhost:8080
 
+## Reliable Web Search
+
+Set `BRAVE_SEARCH_API_KEY` to use Brave's supported web and image search APIs
+instead of scraping Brave's HTML pages. Supply a subscription with access to
+the endpoints you need; any API charges and quotas belong to that subscription.
+The key stays on the server and is sent only to Brave's API, never to the browser
+or the optional public proxy pool. API failures respect cooldowns and do not
+silently fall back to scraping or retry through other IPs.
+
+Without a key, Brave and DuckDuckGo still use their HTML endpoints. Pacing and
+backoff reduce load but cannot remove upstream bot blocks. Wikimedia Commons
+provides an independent, keyless image source; its media collection is not a
+replacement for a general web image index.
+
 ## Upstream Request Limits
 
-Brave, DuckDuckGo and Wiby page fetches are spaced at least three seconds apart per
+Brave, DuckDuckGo, Wiby and Wikimedia Commons page fetches are spaced at least three seconds apart per
 engine, shared across queries and text/image searches within one process.
 Cache hits make no upstream requests. Set `ENGINE_REQUEST_INTERVAL_SECS` to
 change the spacing (`0` disables pacing). Queue time does not consume
@@ -54,8 +68,17 @@ crates.io, and so on). There is no Google adapter.
 Blocked engines surface in the per-engine status panel with a retry
 countdown, and the search page keeps a **More results** and **Restart
 search** control so a stalled or expired search can be resumed without a
-reload. Image results load on click, so no third-party image is fetched by
-the browser until asked for.
+reload. Streams with no traffic for 45 seconds reconnect with backoff.
+
+Image previews load automatically as they approach the viewport, through a
+same-origin `/thumbnail` route. The browser does not contact image hosts for
+previews. The server accepts only HTTPS Brave and Wikimedia thumbnail hosts,
+rejects redirects and non-raster content, and bounds download size, concurrency
+and duration. Thumbnail requests have a separate rate limit from searches;
+successful previews cache privately in the browser for one hour. Failed
+previews show a retry button instead of a broken image. Clicking an image link
+still opens the external source. Brave image pagination never refetches its
+single batch.
 
 ## Reverse Proxies
 
@@ -71,6 +94,34 @@ header, or a client can still choose its own rate-limit bucket.
 The app's own logs and error messages don't include query text. Rocket's
 access log and any reverse-proxy log still record the request URI, which
 contains the query — turn those off or scrub them if that matters.
+
+Brave sometimes supplies opaque `/go/v1/` links instead of direct destinations.
+Those links stay on `search.brave.com` and may show Brave's link-confirmation
+page; they are not fetched ahead of clicks or rewritten to guessed destinations.
+Older cached relative links remain until cache expiry.
+
+## Live Reliability Checks
+
+Start an isolated local instance with a fresh `CACHE_DB_PATH` to measure cold
+searches without changing your normal cache. From `private-search/`, run:
+
+```sh
+npm run test:live -- --base http://127.0.0.1:8080 --output /tmp/search-live.json
+```
+
+Optionally pass `--reference http://127.0.0.1:8888` for an owned SearXNG instance
+with JSON enabled and `brave`, `duckduckgo`, `wiby`, `wikipedia`, `brave.images`
+and `wikicommons.images` enabled. The script spaces searches, alternates system
+order, validates results and real thumbnail bytes, tests pagination/reconnects,
+and exercises six cached readers. Final probes intentionally exhaust the local
+search limit for up to one minute; do not run against a shared instance.
+
+This is a bounded smoke test, not a throughput benchmark or proof of ban
+immunity. Response sizes differ (10 text/25 image results here versus the
+reference engine batch); both systems share upstream egress and reputation.
+Reference malformed URLs are reported separately from app assertions. Use
+browser checks for image decoding and controlled tests for upstream failures
+that did not occur during the live window.
 
 ## Upgrading
 

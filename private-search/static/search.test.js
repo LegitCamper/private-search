@@ -38,7 +38,7 @@ function harness(fetch) {
     clearTimeout(timer) { timers.delete(timer); },
     IntersectionObserver: class { observe() {} disconnect() {} },
   });
-  vm.runInContext(`${source}\n globalThis.app = { startPolling, loadNextPage,
+  vm.runInContext(`${source}\n globalThis.app = { startPolling, loadNextPage, renderImageResult,
     state: () => ({ batchLoading, polling, hasMoreResults, consecutiveFailures }) };`, context);
   return {
     app: context.app, elements, timers,
@@ -133,4 +133,39 @@ test("Retry-After accepts seconds, HTTP dates, and invalid values", () => {
   assert.equal(core.retryAfterMs("Wed, 21 Oct 2015 07:28:00 GMT", Date.UTC(2015, 9, 21, 7, 27)), 60000);
   assert.equal(core.retryAfterMs("nonsense"), 0);
   assert.equal(core.retryAfterMs(null), 0);
+});
+
+test("images load lazily through local proxy and retry without contacting source", () => {
+  const page = harness(() => { throw new Error("unexpected fetch"); });
+  const elements = new Map(["img", ".load-image", ".image-error"].map(selector => {
+    const listeners = {};
+    return [selector, { hidden: false, listeners,
+      addEventListener(name, callback) { listeners[name] = callback; } }];
+  }));
+  const skeleton = { querySelector: selector => elements.get(selector) };
+  const sourceUrl = "https://imgs.search.brave.com/test?image=cat&width=300";
+  page.app.renderImageResult(skeleton, { url: sourceUrl, title: "Cat" }, false);
+  assert.match(skeleton.innerHTML, /src="\/thumbnail\?url=https%3A/);
+  assert.match(skeleton.innerHTML, /loading="lazy"/);
+  assert.doesNotMatch(skeleton.innerHTML, /<img[^>]+(?:data-src=| hidden)/);
+  const image = elements.get("img");
+  const retry = elements.get(".load-image");
+  image.listeners.error();
+  assert.equal(image.hidden, true);
+  assert.equal(retry.hidden, false);
+  retry.listeners.click();
+  assert.equal(image.src, `/thumbnail?url=${encodeURIComponent(sourceUrl)}`);
+  assert.equal(image.hidden, false);
+  assert.equal(retry.hidden, true);
+});
+
+test("stalled connection aborts and schedules retry instead of loading forever", async () => {
+  const page = harness((_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("aborted")));
+  }));
+  const pending = page.app.startPolling("testing");
+  assert.equal(await page.tick(), 45000);
+  await pending;
+  assert.equal(page.app.state().batchLoading, false);
+  assert.equal([...page.timers.values()][0].delay, 1000);
 });

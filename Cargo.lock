@@ -2023,6 +2023,7 @@ version = "0.1.2"
 dependencies = [
  "log",
  "private-search-engines",
+ "reqwest",
  "rocket",
  "rocket_dyn_templates",
 ]
