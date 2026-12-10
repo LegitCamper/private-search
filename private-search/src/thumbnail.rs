@@ -1,4 +1,9 @@
-use std::{io::Cursor, time::Duration};
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
+};
 
 use reqwest::{Client, Url, redirect::Policy};
 use rocket::{
@@ -13,14 +18,128 @@ use crate::rate_limit::ThumbnailRateLimited;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 static DOWNLOADS: Semaphore = Semaphore::const_new(8);
 
-pub fn client() -> Client {
-    Client::builder()
+pub struct ThumbnailClient {
+    http: Client,
+    cooldowns: Mutex<HashMap<String, Instant>>,
+}
+
+pub fn client() -> ThumbnailClient {
+    let http = Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
         .user_agent("private-search/0.1 (self-hosted image previews)")
         .build()
-        .expect("failed to build thumbnail client")
+        .expect("failed to build thumbnail client");
+    ThumbnailClient {
+        http,
+        cooldowns: Mutex::new(HashMap::new()),
+    }
+}
+
+#[derive(Debug)]
+pub struct ThumbnailError {
+    status: Status,
+    retry_after: Option<Duration>,
+}
+
+impl From<Status> for ThumbnailError {
+    fn from(status: Status) -> Self {
+        Self {
+            status,
+            retry_after: None,
+        }
+    }
+}
+
+impl<'r> Responder<'r, 'static> for ThumbnailError {
+    fn respond_to(self, _request: &'r Request<'_>) -> response::Result<'static> {
+        let mut response = Response::build();
+        response
+            .status(self.status)
+            .raw_header("Cache-Control", "no-store");
+        if let Some(delay) = self.retry_after {
+            response.raw_header(
+                "Retry-After",
+                delay
+                    .as_secs()
+                    .saturating_add(u64::from(delay.subsec_nanos() > 0))
+                    .to_string(),
+            );
+        }
+        response.ok()
+    }
+}
+
+fn retry_delay(value: Option<&str>, now: SystemTime) -> Duration {
+    value
+        .and_then(|value| {
+            value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(Duration::from_secs)
+                .or_else(|| {
+                    httpdate::parse_http_date(value)
+                        .ok()
+                        .map(|date| date.duration_since(now).unwrap_or_default())
+                })
+        })
+        .filter(|delay| Instant::now().checked_add(*delay).is_some())
+        .unwrap_or(Duration::from_secs(60))
+}
+
+impl ThumbnailClient {
+    fn check_cooldown(&self, host: &str) -> Result<(), ThumbnailError> {
+        let mut cooldowns = self.cooldowns.lock().unwrap();
+        if let Some(delay) = cooldowns
+            .get(host)
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+        {
+            return Err(ThumbnailError {
+                status: Status::ServiceUnavailable,
+                retry_after: Some(delay),
+            });
+        }
+        cooldowns.remove(host);
+        Ok(())
+    }
+
+    async fn fetch(&self, url: Url) -> Result<Thumbnail, ThumbnailError> {
+        let host = url.host_str().ok_or(Status::BadRequest)?.to_owned();
+        self.check_cooldown(&host)?;
+        let _permit = timeout(Duration::from_secs(5), DOWNLOADS.acquire())
+            .await
+            .map_err(|_| Status::ServiceUnavailable)?
+            .map_err(|_| Status::ServiceUnavailable)?;
+        self.check_cooldown(&host)?;
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| Status::BadGateway)?;
+        if matches!(response.status().as_u16(), 429 | 503) {
+            let delay = retry_delay(
+                response
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|value| value.to_str().ok()),
+                SystemTime::now(),
+            );
+            let until = Instant::now()
+                .checked_add(delay)
+                .unwrap_or_else(Instant::now);
+            let mut cooldowns = self.cooldowns.lock().unwrap();
+            let deadline = cooldowns.entry(host).or_insert(until);
+            *deadline = (*deadline).max(until);
+            return Err(ThumbnailError {
+                status: Status::ServiceUnavailable,
+                retry_after: Some(deadline.saturating_duration_since(Instant::now())),
+            });
+        }
+        read_thumbnail(response).await.map_err(Into::into)
+    }
 }
 
 fn allowed_url(value: &str) -> Result<Url, Status> {
@@ -76,20 +195,11 @@ impl<'r> Responder<'r, 'static> for Thumbnail {
 #[rocket::get("/thumbnail?<url>")]
 pub async fn thumbnail(
     _limit: ThumbnailRateLimited,
-    client: &State<Client>,
+    client: &State<ThumbnailClient>,
     url: &str,
-) -> Result<Thumbnail, Status> {
+) -> Result<Thumbnail, ThumbnailError> {
     let url = allowed_url(url)?;
-    let _permit = timeout(Duration::from_secs(5), DOWNLOADS.acquire())
-        .await
-        .map_err(|_| Status::ServiceUnavailable)?
-        .map_err(|_| Status::ServiceUnavailable)?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| Status::BadGateway)?;
-    read_thumbnail(response).await
+    client.fetch(url).await
 }
 
 async fn read_thumbnail(mut response: reqwest::Response) -> Result<Thumbnail, Status> {
@@ -146,6 +256,7 @@ mod test {
             let _ = socket.write_all(&response).await;
         });
         client()
+            .http
             .get(format!("http://{address}/"))
             .send()
             .await
@@ -174,6 +285,83 @@ mod test {
         ] {
             assert_eq!(allowed_url(url), Err(Status::BadRequest), "{url}");
         }
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_dates_and_safe_fallbacks() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(retry_delay(Some("120"), now), Duration::from_secs(120));
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(90));
+        assert_eq!(retry_delay(Some(&date), now), Duration::from_secs(90));
+        assert_eq!(
+            retry_delay(Some(&httpdate::fmt_http_date(now)), now),
+            Duration::ZERO
+        );
+        for value in [None, Some("bad"), Some("-1"), Some("18446744073709551615")] {
+            assert_eq!(retry_delay(value, now), Duration::from_secs(60));
+        }
+    }
+
+    #[rocket::async_test]
+    async fn throttle_suppresses_upstream_requests_until_host_recovers() {
+        for status in [429, 503] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = rocket::tokio::spawn(async move {
+                for response in [
+                    format!("HTTP/1.1 {status} Busy\r\nContent-Length: 0\r\nRetry-After: 60\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\nConnection: close\r\n\r\npng".into(),
+                ] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 4096];
+                    assert!(socket.read(&mut request).await.unwrap() > 0);
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let client = client();
+            for _ in 0..3 {
+                let error = client.fetch(url.clone()).await.err().unwrap();
+                assert_eq!(error.status, Status::ServiceUnavailable);
+                assert!(error.retry_after.unwrap() > Duration::from_secs(55));
+            }
+            assert!(client.check_cooldown("other.example").is_ok());
+            client
+                .cooldowns
+                .lock()
+                .unwrap()
+                .insert("127.0.0.1".into(), Instant::now() - Duration::from_secs(1));
+            assert_eq!(client.fetch(url).await.unwrap().bytes, b"png");
+            server.await.unwrap();
+        }
+    }
+
+    #[rocket::async_test]
+    async fn cooling_thumbnail_route_returns_uncached_retry_after() {
+        let client = client();
+        client.cooldowns.lock().unwrap().insert(
+            "upload.wikimedia.org".into(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        let app = rocket::local::asynchronous::Client::tracked(
+            rocket::build()
+                .manage(client)
+                .manage(crate::rate_limit::RateLimiter::default())
+                .mount("/", rocket::routes![thumbnail]),
+        )
+        .await
+        .unwrap();
+        let response = app
+            .get(
+                "/thumbnail?url=https%3A%2F%2Fupload.wikimedia.org%2Fwikipedia%2Fcommons%2Fcat.png",
+            )
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::ServiceUnavailable);
+        assert_eq!(response.headers().get_one("Retry-After"), Some("60"));
+        assert_eq!(
+            response.headers().get_one("Cache-Control"),
+            Some("no-store")
+        );
     }
 
     #[test]

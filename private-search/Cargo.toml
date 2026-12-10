@@ -1,6 +1,6 @@
 [package]
 name = "private-search"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 
 [dependencies]
@@ -9,3 +9,4 @@ rocket_dyn_templates = { version = "0.2.0", features = ["handlebars"] }
 private-search-engines = { path = "../engines" }
 log = "0.4"
 reqwest = { version = "0.12.24", features = ["stream"] }
+httpdate = "1"

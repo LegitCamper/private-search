@@ -38,6 +38,8 @@ let lastBatchSize = 0; // distinct results rendered by the most recent page
 let retryTimer = null;
 let retryAt = 0;
 let requestController = null;
+let pageSuspended = false;
+let resumeSearch = false;
 const engineRetryAt = new Map();
 
 // Page-wide state persists across pagination and reconnects.
@@ -146,6 +148,11 @@ function scheduleRetry(query, status, message, retryAfterMs = 0) {
   onPollFailure(message);
   const delay = Math.max(retryDelayMs(status, consecutiveFailures), retryAfterMs);
   retryAt = Date.now() + delay;
+  armRetry(query);
+  updateControls();
+}
+
+function armRetry(query) {
   const retry = () => {
     if (Date.now() < retryAt) {
       retryTimer = setTimeout(retry, Math.min(retryAt - Date.now(), 2147483647));
@@ -155,8 +162,7 @@ function scheduleRetry(query, status, message, retryAfterMs = 0) {
     retryAt = 0;
     if (polling) streamResults(query);
   };
-  retryTimer = setTimeout(retry, Math.min(delay, 2147483647));
-  updateControls();
+  retryTimer = setTimeout(retry, Math.min(Math.max(0, retryAt - Date.now()), 2147483647));
 }
 
 // Extracts `{error: "..."}` from a non-OK JSON response, falling back to
@@ -197,7 +203,7 @@ function onPollSuccess() {
 }
 
 async function streamResults(query) {
-  if (!polling || batchLoading || query === undefined || query === null) return;
+  if (pageSuspended || !polling || batchLoading || query === undefined || query === null) return;
   batchLoading = true;
   requestController = new AbortController();
   updateControls();
@@ -261,6 +267,7 @@ async function streamResults(query) {
             renderEngineStatusIncremental(action.name, action.report);
             break;
           case "done":
+            resumeSearch = false;
             receivedTerminal = true;
             onPollSuccess();
             hasMoreResults = action.hasMore;
@@ -308,7 +315,8 @@ async function streamResults(query) {
     requestController = null;
     batchLoading = false;
     updateControls();
-    if (receivedTerminal && !polling) scheduleContinue();
+    if (receivedTerminal && !polling && !pageSuspended && !resumeSearch) scheduleContinue();
+    resumeInterruptedSearch();
   }
 }
 
@@ -569,6 +577,7 @@ function stopWatchingForEnd() {
 }
 
 function loadNextPage() {
+  if (pageSuspended) return;
   // `polling` covers the initial request and retries as well as scroll-
   // initiated ones. Do not append placeholders while any of those is still
   // active: a slow initial response used to let every scroll event add
@@ -611,8 +620,31 @@ function updateControls() {
 }
 
 addEventListener("pagehide", () => {
-  stopPolling();
+  pageSuspended = true;
+  resumeSearch ||= polling;
+  polling = false;
+  clearTimeout(retryTimer);
+  retryTimer = null;
   requestController?.abort();
+});
+
+function resumeInterruptedSearch() {
+  if (pageSuspended || !resumeSearch || batchLoading) return;
+  resumeSearch = false;
+  polling = true;
+  if (retryAt > Date.now()) {
+    armRetry(get_query());
+  } else {
+    retryAt = 0;
+    streamResults(get_query());
+  }
+  updateControls();
+}
+
+addEventListener("pageshow", (event) => {
+  if (!event.persisted) return;
+  pageSuspended = false;
+  resumeInterruptedSearch();
 });
 
 // Re-checks, after a batch lands, whether the end of the list is *still* in
@@ -622,6 +654,7 @@ addEventListener("pagehide", () => {
 // also what carries the retry path: a poll that only succeeded on its second
 // or third attempt resolved its caller's promise long ago.
 function maybeContinue() {
+  if (pageSuspended) return;
   if (
     shouldAutoContinue({
       lastBatchSize,

@@ -359,6 +359,7 @@ impl From<&EngineOutcome> for EngineStatus {
             EngineOutcome::Ok => EngineStatus::Ok,
             EngineOutcome::TimedOut => EngineStatus::TimedOut,
             EngineOutcome::Failed(msg) => EngineStatus::Failed(msg.clone()),
+            EngineOutcome::QueryRejected(msg) => EngineStatus::Failed(msg.clone()),
             EngineOutcome::Blocked { message, .. } => EngineStatus::Failed(message.clone()),
             EngineOutcome::Deferred(msg) => EngineStatus::CoolingDown(msg.clone()),
         }
@@ -447,6 +448,7 @@ pub struct StreamDone {
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamErrorPayload {
     pub message: String,
+    pub retryable: bool,
     #[serde(rename = "retryAfterMs", skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
 }
@@ -659,13 +661,10 @@ impl Ranker<CachedResult> for DomainWordRanker {
     }
 }
 
-/// Images have no per-engine text relevance signal worth scoring — just a
-/// deterministic order (alphabetical by URL) so pagination is stable.
-struct UrlSortRanker;
+struct ProviderOrderRanker;
 
-impl Ranker<CachedImage> for UrlSortRanker {
-    fn rank(&self, _query: &str, mut batch: Vec<CachedImage>) -> Vec<CachedImage> {
-        batch.sort_by(|a, b| a.url.cmp(&b.url));
+impl Ranker<CachedImage> for ProviderOrderRanker {
+    fn rank(&self, _query: &str, batch: Vec<CachedImage>) -> Vec<CachedImage> {
         batch
     }
 }
@@ -681,6 +680,9 @@ struct TextSource<E> {
 
 fn source_error(error: search_engines::EngineError) -> EngineOutcome {
     match error {
+        search_engines::EngineError::QueryRejected(message) => {
+            EngineOutcome::QueryRejected(message)
+        }
         search_engines::EngineError::PaginationExpired(message) => EngineOutcome::Deferred(message),
         error @ search_engines::EngineError::Blocked {
             retry_after: Some(retry_after),
@@ -708,7 +710,7 @@ fn record_source_outcome(engine: &'static str, started: Instant, outcome: &Engin
             record_failure_with_retry(engine, *retry_after)
         }
         EngineOutcome::Failed(_) | EngineOutcome::TimedOut => record_failure(engine),
-        EngineOutcome::Deferred(_) => {}
+        EngineOutcome::Deferred(_) | EngineOutcome::QueryRejected(_) => {}
     }
 }
 
@@ -797,16 +799,28 @@ where
         query: &str,
         start: usize,
     ) -> Result<Vec<CachedImage>, EngineOutcome> {
+        Ok(self.fetch_batch(query, start).await?.rows)
+    }
+
+    async fn fetch_batch(
+        &self,
+        query: &str,
+        start: usize,
+    ) -> Result<search_cache::FetchedPage<CachedImage>, EngineOutcome> {
         self.0
-            .search_images(query, start, ENGINE_PAGE_HINT)
+            .search_image_page(query, start, ENGINE_PAGE_HINT)
             .await
-            .map(|rows| {
-                rows.into_iter()
+            .map(|page| search_cache::FetchedPage {
+                next_start: page.next_start,
+                exhausted: page.exhausted,
+                rows: page
+                    .rows
+                    .into_iter()
                     .map(|r| CachedImage {
                         url: r.url,
                         title: r.title,
                     })
-                    .collect()
+                    .collect(),
             })
             .map_err(source_error)
     }
@@ -1045,7 +1059,7 @@ async fn image_cache() -> &'static MergedCache<CachedImage> {
     IMAGE_CACHE
         .get_or_init(|| async {
             let pool = search_cache::shared_pool().await.clone();
-            MergedCache::new(pool, "image", Arc::new(UrlSortRanker))
+            MergedCache::new(pool, "image", Arc::new(ProviderOrderRanker))
         })
         .await
 }
@@ -1098,7 +1112,7 @@ fn record_outcomes<E: Copy>(
                 EngineOutcome::Blocked { retry_after, .. } => {
                     record_failure_with_retry(name, *retry_after)
                 }
-                EngineOutcome::Deferred(_) => {}
+                EngineOutcome::Deferred(_) | EngineOutcome::QueryRejected(_) => {}
             }
         }
     }
@@ -1229,6 +1243,7 @@ where
         }),
         CacheEvent::Error(_) => StreamEvent::Error(StreamErrorPayload {
             message: "search cache failed".into(),
+            retryable: true,
             retry_after_ms: None,
         }),
     }
@@ -1300,6 +1315,12 @@ where
         match acc.terminal_error_message(usable_is_empty) {
             Some(message) => StreamEvent::Error(StreamErrorPayload {
                 message,
+                retryable: usable_is_empty
+                    || acc.temporarily_unavailable
+                    || acc
+                        .outcomes
+                        .iter()
+                        .any(|(_, outcome)| !matches!(outcome, EngineOutcome::QueryRejected(_))),
                 retry_after_ms: acc
                     .cooling_engines
                     .iter()
@@ -1872,6 +1893,52 @@ mod test {
         assert!(matches!(outcome, EngineOutcome::Deferred(_)));
         record_outcomes(&[name], |name| name, &[(name.into(), outcome)]);
         assert!(cooldown_remaining(name).is_none());
+    }
+
+    #[test]
+    fn image_ranking_preserves_provider_relevance() {
+        let rows = vec![
+            CachedImage {
+                url: "https://example.com/z".into(),
+                title: "Best".into(),
+            },
+            CachedImage {
+                url: "https://example.com/a".into(),
+                title: "Worse".into(),
+            },
+        ];
+        let ranked = ProviderOrderRanker.rank("query", rows);
+        assert_eq!(ranked[0].title, "Best");
+        assert_eq!(ranked[1].title, "Worse");
+    }
+
+    #[test]
+    fn rejected_query_does_not_disable_other_searches_or_retry_forever() {
+        let name = "query-rejection-test";
+        let outcome = source_error(search_engines::EngineError::QueryRejected(
+            "invalid parameters".into(),
+        ));
+        record_source_outcome(name, Instant::now(), &outcome);
+        assert!(cooldown_remaining(name).is_none());
+        let mut acc = StreamAccumulator {
+            outcomes: vec![(name.into(), outcome)],
+            ..StreamAccumulator::default()
+        };
+        let (event, _) = map_and_observe(&mut acc, false, "query", done_event(1), convert_for_test);
+        assert!(matches!(
+            event,
+            StreamEvent::Error(StreamErrorPayload {
+                retryable: false,
+                ..
+            })
+        ));
+        record_source_outcome(
+            name,
+            Instant::now(),
+            &EngineOutcome::Failed("upstream failed".into()),
+        );
+        assert!(cooldown_remaining(name).is_some());
+        record_success(name);
     }
 
     #[test]

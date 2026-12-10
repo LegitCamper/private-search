@@ -519,6 +519,18 @@ pub(crate) async fn order_len(pool: &SqlitePool, order_id: i64) -> Result<i64, s
     Ok(count)
 }
 
+pub(crate) async fn order_covers_members(
+    pool: &SqlitePool,
+    query_id: i64,
+    order_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM query_row_members member WHERE member.query_id = ? AND NOT EXISTS (SELECT 1 FROM order_entries entry WHERE entry.order_id = ? AND entry.row_id = member.row_id))")
+        .bind(query_id)
+        .bind(order_id)
+        .fetch_one(pool)
+        .await
+}
+
 /// The query's current canonical order id, if any build has ever completed
 /// a ranking pass for it.
 pub(crate) async fn get_canonical_order_id(

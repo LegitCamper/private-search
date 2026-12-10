@@ -52,6 +52,12 @@ pub struct RawImage {
     pub title: String,
 }
 
+pub struct ImagePage {
+    pub rows: Vec<RawImage>,
+    pub next_start: usize,
+    pub exhausted: Option<bool>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
     RateLimited,
@@ -76,6 +82,7 @@ impl std::fmt::Display for BlockKind {
 pub enum EngineError {
     ReqwestError(reqwest::Error),
     ParseError(String),
+    QueryRejected(String),
     PaginationExpired(String),
     Timeout, // engine timeout
     // A captcha or rate limit calls for backoff, while a missing results
@@ -117,6 +124,7 @@ impl std::fmt::Display for EngineError {
         match self {
             EngineError::ReqwestError(e) => write!(f, "request {}", redact(e)),
             EngineError::ParseError(e) => write!(f, "parse error: {e}"),
+            EngineError::QueryRejected(e) => write!(f, "query rejected: {e}"),
             EngineError::PaginationExpired(e) => write!(f, "pagination expired: {e}"),
             EngineError::Timeout => write!(f, "engine timed out"),
             EngineError::Blocked {
@@ -135,6 +143,22 @@ impl std::fmt::Display for EngineError {
 }
 
 impl std::error::Error for EngineError {}
+
+pub(crate) fn mediawiki_error(engine: &str, code: &str) -> EngineError {
+    match code {
+        "nosrsearch"
+        | "badvalue"
+        | "cirrussearch-parse-error"
+        | "cirrussearch-regex-syntax-error"
+        | "cirrussearch-regex-too-complex-error"
+        | "cirrussearch-query-too-complex-error"
+        | "cirrussearch-query-too-long"
+        | "cirrussearch-query-too-long-with-exemptions" => {
+            EngineError::QueryRejected(format!("{engine} rejected search parameters"))
+        }
+        _ => EngineError::ParseError(format!("{engine} returned an API error")),
+    }
+}
 
 #[async_trait]
 pub trait EngineInfo: Clone + Send {
@@ -178,7 +202,7 @@ pub trait SearchEngine: EngineInfo + Clone + Send {
 }
 
 #[async_trait]
-pub trait ImageEngine: EngineInfo + Clone + Send {
+pub trait ImageEngine: EngineInfo + Clone + Send + Sync {
     fn next_image_start(&self, start: usize, result_count: usize) -> usize {
         start.saturating_add(result_count)
     }
@@ -190,6 +214,20 @@ pub trait ImageEngine: EngineInfo + Clone + Send {
         start: usize,
         count: usize,
     ) -> Result<Vec<RawImage>, EngineError>;
+
+    async fn search_image_page(
+        &self,
+        query: &str,
+        start: usize,
+        count: usize,
+    ) -> Result<ImagePage, EngineError> {
+        let rows = self.search_images(query, start, count).await?;
+        Ok(ImagePage {
+            next_start: self.next_image_start(start, rows.len()),
+            rows,
+            exhausted: None,
+        })
+    }
 }
 
 /// A single Firefox identity keeps the complete header set internally
@@ -305,6 +343,13 @@ pub(crate) async fn body_or_block(
             retry_after,
             detail: format!("{engine} returned HTTP {}", status.as_u16()),
         });
+    }
+
+    if matches!(status.as_u16(), 400 | 422) {
+        return Err(EngineError::QueryRejected(format!(
+            "{engine} returned HTTP {}",
+            status.as_u16()
+        )));
     }
 
     resp.text().await.map_err(EngineError::ReqwestError)
@@ -707,5 +752,35 @@ mod test {
             .lines()
             .find(|line| line.starts_with("accept-encoding:"));
         println!("reqwest sent Accept-Encoding: {accept_encoding:?}");
+    }
+
+    #[tokio::test]
+    async fn http_query_rejection_is_distinct_from_service_failure() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        for status in [400, 422, 403, 429, 503] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                socket.write_all(format!("HTTP/1.1 {status} Error\r\nContent-Length: 13\r\nConnection: close\r\n\r\nprivate query").as_bytes()).await.unwrap();
+            });
+            let response = browser_client()
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .unwrap();
+            let error = body_or_block(response, "test").await.unwrap_err();
+            assert_eq!(
+                matches!(error, EngineError::QueryRejected(_)),
+                matches!(status, 400 | 422)
+            );
+            assert!(!error.to_string().contains("private query"));
+            server.await.unwrap();
+        }
     }
 }

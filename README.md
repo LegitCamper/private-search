@@ -44,9 +44,20 @@ max 2) — the defaults keep amplification at one upstream request per fetch,
 plus the existing direct fallback.
 
 Failures trigger exponential cooldowns (`ENGINE_COOLDOWN_BASE_SECS`, default
-60; `ENGINE_COOLDOWN_MAX_SECS`, default 1800). Pagination-session expiry does
-not disable an engine globally. DuckDuckGo continuation forms remain in
+60; `ENGINE_COOLDOWN_MAX_SECS`, default 1800). Pagination-session expiry and
+query validation errors do not disable an engine globally. Rejected queries
+stop paging that source until cache expiry. DuckDuckGo continuation forms remain in
 memory for up to one hour; restarting the server loses those sessions.
+
+Thumbnail HTTP 429/503 responses pause that thumbnail host across queries,
+honoring `Retry-After` (seconds or HTTP date, default 60s). Other hosts stay
+available. The local response returns HTTP 503 with the remaining retry delay;
+retries during that delay do not contact the upstream host.
+
+New image orders preserve provider relevance rather than sorting by URL.
+Commons continuation survives pages with no usable previews. Existing cached
+image orders keep their original order until expiry. Exhausted short result
+windows are reused without creating new cache orders on each visit.
 
 Pacing reduces request bursts, but cannot guarantee that upstream services
 will accept scraping traffic. Existing cached results and exhaustion flags

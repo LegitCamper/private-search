@@ -10,6 +10,7 @@ const source = readFileSync(new URL("./search.js", import.meta.url), "utf8")
 function harness(fetch) {
   const timers = new Map();
   const elements = new Map();
+  const listeners = new Map();
   let nextTimer = 0;
   let now = Date.now();
   const element = () => ({
@@ -33,15 +34,18 @@ function harness(fetch) {
       getElementById: lookup, querySelector: lookup,
       querySelectorAll: () => [], createElement: element,
     },
-    addEventListener() {}, setInterval() {},
+    addEventListener(name, callback) { listeners.set(name, callback); }, setInterval() {},
     setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(timer) { timers.delete(timer); },
     IntersectionObserver: class { observe() {} disconnect() {} },
   });
   vm.runInContext(`${source}\n globalThis.app = { startPolling, loadNextPage, renderImageResult,
-    state: () => ({ batchLoading, polling, hasMoreResults, consecutiveFailures }) };`, context);
+    state: () => ({ batchLoading, polling, hasMoreResults, consecutiveFailures, retryAt,
+      currentPageStart, currentPageOrderToken, lastEventId: currentPageReducer?.lastEventId, seen: seenUrls.size }) };`, context);
   return {
     app: context.app, elements, timers,
+    dispatch(name, event = {}) { listeners.get(name)?.(event); },
+    elapse(milliseconds) { now += milliseconds; },
     async tick() {
       const [id, timer] = timers.entries().next().value;
       timers.delete(id);
@@ -117,6 +121,98 @@ test("typed upstream deadline survives terminal error", async () => {
   ]));
   await page.app.startPolling("testing");
   assert.equal([...page.timers.values()][0].delay, 120000);
+});
+
+test("BFCache resumes interrupted window with order, sequence and dedup intact", async () => {
+  const urls = [];
+  const page = harness(async (url, { signal }) => {
+    urls.push(url);
+    if (urls.length > 1) return response([
+      ["results", { entries: [{ position: 0, result: { url: "https://example.com/item", title: "Replay" } }] }],
+      ["done", { activeOrderId: 42, nextCursor: 1, hasMore: false }],
+    ]);
+    return {
+      ok: true,
+      body: new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'id: 1\nevent: meta\ndata: {"orderId":42}\n\nid: 2\nevent: results\ndata: {"entries":[{"position":0,"result":{"url":"https://example.com/item","title":"Original"}}]}\n\n'
+        ));
+        signal.addEventListener("abort", () => controller.error(new Error("aborted")));
+      } }),
+    };
+  });
+  const initial = page.app.startPolling("testing");
+  await new Promise(setImmediate);
+  page.dispatch("pagehide", { persisted: true });
+  page.dispatch("pageshow", { persisted: true });
+  assert.equal(urls.length, 1);
+  await initial;
+  await new Promise(setImmediate);
+  assert.equal(urls.length, 2);
+  const resumed = new URL(urls[1], "https://example.com");
+  assert.equal(resumed.searchParams.get("order"), "42");
+  assert.equal(resumed.searchParams.get("after"), "2");
+  assert.equal(resumed.searchParams.get("start"), "0");
+  assert.equal(page.app.state().seen, 1);
+  assert.equal(page.app.state().hasMoreResults, false);
+  assert.equal(page.app.state().batchLoading, false);
+});
+
+test("BFCache preserves remaining retry deadline without resetting backoff", async () => {
+  let calls = 0;
+  const page = harness(async () => {
+    calls++;
+    return response([["error", { message: "paused", retryAfterMs: 60000 }]]);
+  });
+  await page.app.startPolling("testing");
+  const before = page.app.state();
+  page.dispatch("pagehide", { persisted: true });
+  assert.equal(page.timers.size, 0);
+  page.elapse(10000);
+  page.dispatch("pageshow", { persisted: true });
+  assert.equal(calls, 1);
+  assert.equal(page.app.state().retryAt, before.retryAt);
+  assert.equal(page.app.state().consecutiveFailures, 1);
+  assert.equal(await page.tick(), 50000);
+  assert.equal(calls, 2);
+});
+
+test("BFCache leaves completed windows alone", async () => {
+  for (const hasMore of [false, true]) {
+    let calls = 0;
+    const page = harness(async () => {
+      calls++;
+      return response([["done", { activeOrderId: 42, nextCursor: 0, hasMore }]]);
+    });
+    await page.app.startPolling("testing");
+    page.dispatch("pagehide", { persisted: true });
+    page.dispatch("pageshow", { persisted: true });
+    await new Promise(setImmediate);
+    assert.equal(calls, 1);
+    assert.equal(page.app.state().polling, false);
+  }
+});
+
+test("repeated hide/show waits for aborted fetch before starting replacement", async () => {
+  let calls = 0;
+  let rejectFirst;
+  const page = harness(() => {
+    calls++;
+    if (calls === 1) return new Promise((_resolve, reject) => { rejectFirst = reject; });
+    return Promise.resolve(response([["done", { hasMore: false, nextCursor: 0 }]]));
+  });
+  const initial = page.app.startPolling("testing");
+  for (let index = 0; index < 3; index++) {
+    page.dispatch("pagehide", { persisted: true });
+    page.app.loadNextPage();
+    page.dispatch("pageshow", { persisted: true });
+  }
+  assert.equal(calls, 1);
+  rejectFirst(new Error("aborted"));
+  await initial;
+  await new Promise(setImmediate);
+  assert.equal(calls, 2);
+  assert.equal(page.app.state().consecutiveFailures, 0);
 });
 
 test("HTTP Retry-After takes precedence over exponential backoff", async () => {

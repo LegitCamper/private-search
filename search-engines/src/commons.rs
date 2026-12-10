@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use crate::{EngineError, EngineInfo, ImageEngine, RawImage, sites};
+use crate::{EngineError, EngineInfo, ImageEngine, ImagePage, RawImage, sites};
 
 #[derive(Clone)]
 pub struct WikimediaCommons;
@@ -30,6 +30,13 @@ struct Response {
     query: Option<Query>,
     error: Option<serde_json::Value>,
     batchcomplete: Option<bool>,
+    #[serde(rename = "continue")]
+    continuation: Option<Continuation>,
+}
+
+#[derive(Deserialize)]
+struct Continuation {
+    gsroffset: usize,
 }
 
 #[derive(Deserialize)]
@@ -51,9 +58,13 @@ struct ImageInfo {
 }
 
 fn images(response: Response) -> Result<Vec<RawImage>, EngineError> {
-    if response.error.is_some() {
-        return Err(EngineError::ParseError(
-            "Wikimedia Commons returned an API error".into(),
+    if let Some(error) = response.error {
+        return Err(crate::mediawiki_error(
+            "Wikimedia Commons",
+            error
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
         ));
     }
     let Some(mut query) = response.query else {
@@ -95,6 +106,20 @@ fn images(response: Response) -> Result<Vec<RawImage>, EngineError> {
         .collect())
 }
 
+fn image_page(response: Response, start: usize) -> Result<ImagePage, EngineError> {
+    let next_start = response.continuation.as_ref().map(|next| next.gsroffset);
+    if next_start.is_some_and(|next| next <= start || next > i64::MAX as usize) {
+        return Err(EngineError::ParseError(
+            "Wikimedia Commons returned an invalid continuation".into(),
+        ));
+    }
+    Ok(ImagePage {
+        next_start: next_start.unwrap_or(start),
+        exhausted: Some(next_start.is_none()),
+        rows: images(response)?,
+    })
+}
+
 #[async_trait]
 impl ImageEngine for WikimediaCommons {
     fn next_image_start(&self, start: usize, _result_count: usize) -> usize {
@@ -105,21 +130,56 @@ impl ImageEngine for WikimediaCommons {
         &self,
         query: &str,
         start: usize,
-        _count: usize,
+        count: usize,
     ) -> Result<Vec<RawImage>, EngineError> {
+        Ok(self.search_image_page(query, start, count).await?.rows)
+    }
+
+    async fn search_image_page(
+        &self,
+        query: &str,
+        start: usize,
+        _count: usize,
+    ) -> Result<ImagePage, EngineError> {
         let response = sites::get_json_with(
             &search_url(query, start),
             self.name(),
             &[("User-Agent", USER_AGENT)],
         )
         .await?;
-        images(response)
+        image_page(response, start)
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn filtered_pages_retain_continuation_and_terminal_pages_exhaust() {
+        let page = image_page(serde_json::from_str(r#"{"continue":{"gsroffset":37},"query":{"pages":[{"index":1,"title":"File:Missing.jpg"}]}}"#).unwrap(), 0).unwrap();
+        assert!(page.rows.is_empty());
+        assert_eq!(page.next_start, 37);
+        assert_eq!(page.exhausted, Some(false));
+        let terminal = image_page(
+            serde_json::from_str(r#"{"batchcomplete":true}"#).unwrap(),
+            37,
+        )
+        .unwrap();
+        assert!(terminal.rows.is_empty());
+        assert_eq!(terminal.exhausted, Some(true));
+    }
+
+    #[test]
+    fn repeated_or_backwards_continuation_is_rejected() {
+        for cursor in [0, 20] {
+            let response = serde_json::from_value(
+                serde_json::json!({"continue":{"gsroffset":cursor},"batchcomplete":true}),
+            )
+            .unwrap();
+            assert!(image_page(response, 20).is_err());
+        }
+    }
 
     #[test]
     fn image_search_encodes_terms_and_advances_past_filtered_rows() {

@@ -70,6 +70,12 @@ pub trait Ranker<R: CacheableRow>: Send + Sync {
     fn rank(&self, query: &str, batch: Vec<R>) -> Vec<R>;
 }
 
+pub struct FetchedPage<R> {
+    pub rows: Vec<R>,
+    pub next_start: usize,
+    pub exhausted: Option<bool>,
+}
+
 /// Caller-supplied way to pull one more raw page from one upstream source
 /// (e.g. a search engine). Decouples this crate from knowing about any
 /// particular engine. `start` is that source's own cursor — callers get
@@ -88,6 +94,18 @@ pub trait EngineSource<R: CacheableRow>: Send + Sync {
     }
     fn record_outcome(&self, _started: std::time::Instant, _outcome: &EngineOutcome) {}
     async fn fetch_page(&self, query: &str, start: usize) -> Result<Vec<R>, EngineOutcome>;
+    async fn fetch_batch(
+        &self,
+        query: &str,
+        start: usize,
+    ) -> Result<FetchedPage<R>, EngineOutcome> {
+        let rows = self.fetch_page(query, start).await?;
+        Ok(FetchedPage {
+            next_start: self.next_start(start, rows.len()),
+            rows,
+            exhausted: None,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -143,6 +161,7 @@ pub struct PositionedRow<R> {
 pub enum EngineOutcome {
     Ok,
     Failed(String),
+    QueryRejected(String),
     Blocked {
         message: String,
         retry_after: Duration,
@@ -578,7 +597,7 @@ async fn release_first_window<R: CacheableRow>(
     query_id: i64,
     order_id: i64,
     build: &Arc<Build<R>>,
-    buffered: Vec<(&'static str, Vec<R>, usize)>,
+    buffered: Vec<(&'static str, FetchedPage<R>)>,
     state: &mut BuildState,
 ) -> Result<(), sqlx::Error> {
     let mut progress = Vec::with_capacity(buffered.len());
@@ -588,7 +607,12 @@ async fn release_first_window<R: CacheableRow>(
     let mut fresh_order: Vec<String> = Vec::new();
     let mut fresh: HashMap<String, (R, Vec<&'static str>)> = HashMap::new();
 
-    for (name, rows, next_start) in buffered {
+    for (name, page) in buffered {
+        let FetchedPage {
+            rows,
+            next_start,
+            exhausted,
+        } = page;
         let raw_count = rows.len();
         let mut new_count = 0usize;
         let mut seen_this_engine: HashSet<String> = HashSet::new();
@@ -614,7 +638,7 @@ async fn release_first_window<R: CacheableRow>(
             }
         }
 
-        let source_exhausted = raw_count == 0 || new_count == 0;
+        let source_exhausted = exhausted.unwrap_or(raw_count == 0 || new_count == 0);
         state.exhausted.insert(name, source_exhausted);
         let advanced = next_start as i64;
         state.next_start.insert(name, advanced);
@@ -819,7 +843,16 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                 let outcome = match src.wait_ready().await {
                     Ok(()) => {
                         started = std::time::Instant::now();
-                        match timeout(round_timeout, src.fetch_page(&q, start_for_src)).await {
+                        match timeout(round_timeout, src.fetch_batch(&q, start_for_src)).await {
+                            Ok(Ok(page))
+                                if page.exhausted == Some(false)
+                                    && (page.next_start <= start_for_src
+                                        || page.next_start > i64::MAX as usize) =>
+                            {
+                                Err(EngineOutcome::Failed(
+                                    "invalid upstream continuation".into(),
+                                ))
+                            }
                             Ok(result) => result,
                             Err(_) => Err(EngineOutcome::TimedOut),
                         }
@@ -833,10 +866,7 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                     started,
                     outcome.as_ref().err().unwrap_or(&EngineOutcome::Ok),
                 );
-                let next_start = outcome.as_ref().map_or(start_for_src, |rows| {
-                    src.next_start(start_for_src, rows.len())
-                });
-                (src.name(), next_start, outcome)
+                (src.name(), outcome)
             });
         }
 
@@ -849,7 +879,7 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
             None
         };
         let mut holding = deadline.is_some();
-        let mut buffered: Vec<(&'static str, Vec<R>, usize)> = Vec::new();
+        let mut buffered: Vec<(&'static str, FetchedPage<R>)> = Vec::new();
 
         // `join_next` (not `join_all`/collecting into a `Vec` first) is the
         // whole point: each engine's settlement is committed and emitted the
@@ -872,7 +902,7 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                             holding = false;
                             let taken = std::mem::take(&mut buffered);
                             let names: Vec<&'static str> =
-                                taken.iter().map(|(name, _, _)| *name).collect();
+                                taken.iter().map(|(name, _)| *name).collect();
                             if let Err(e) = release_first_window(
                                 &pool,
                                 ranker.as_ref(),
@@ -918,7 +948,7 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                 if holding {
                     holding = false;
                     let taken = std::mem::take(&mut buffered);
-                    let names: Vec<&'static str> = taken.iter().map(|(name, _, _)| *name).collect();
+                    let names: Vec<&'static str> = taken.iter().map(|(name, _)| *name).collect();
                     if let Err(e) = release_first_window(
                         &pool,
                         ranker.as_ref(),
@@ -947,7 +977,7 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                 break;
             };
 
-            let (name, next_start, outcome) = match joined {
+            let (name, outcome) = match joined {
                 Ok(v) => v,
                 Err(join_err) => {
                     log::warn!("engine task join error: {join_err}");
@@ -956,10 +986,15 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
             };
 
             match outcome {
-                Ok(rows) if holding => {
-                    buffered.push((name, rows, next_start));
+                Ok(page) if holding => {
+                    buffered.push((name, page));
                 }
-                Ok(rows) => {
+                Ok(page) => {
+                    let FetchedPage {
+                        rows,
+                        next_start,
+                        exhausted,
+                    } = page;
                     let raw_count = rows.len();
                     let mut new_count = 0usize;
                     let mut fresh: Vec<db::FreshRow<R>> = Vec::new();
@@ -984,7 +1019,7 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
 
                     state
                         .exhausted
-                        .insert(name, raw_count == 0 || new_count == 0);
+                        .insert(name, exhausted.unwrap_or(raw_count == 0 || new_count == 0));
                     state.next_start.insert(name, next_start as i64);
 
                     // The ranker only sees this engine's genuinely novel rows
@@ -1063,6 +1098,29 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                         .await;
                 }
                 Err(outcome) => {
+                    if matches!(outcome, EngineOutcome::QueryRejected(_)) {
+                        let commit = db::commit_engine_round::<R>(
+                            &pool,
+                            db::EngineRoundCommit {
+                                query_id,
+                                order_id,
+                                start_position: state.position,
+                                engine_name: name,
+                                next_start: state.next_start[name],
+                                exhausted: true,
+                                fetched_at: chrono::Utc::now().naive_utc(),
+                                fresh: Vec::new(),
+                                rediscovered: Vec::new(),
+                            },
+                        )
+                        .await;
+                        if let Err(error) = commit {
+                            build.emit(CacheEvent::Error(error.to_string())).await;
+                            remove_build_from_registry(&registry, registry_key, &build).await;
+                            return;
+                        }
+                        state.exhausted.insert(name, true);
+                    }
                     log::warn!("source \"{name}\": {outcome:?}");
                     failed_this_call.insert(name);
                     build
@@ -1323,6 +1381,33 @@ impl<R: CacheableRow> MergedCache<R> {
                 drop(builds);
                 build.wait_finished().await;
                 continue;
+            }
+
+            if let Some(order_id) = base_order_id {
+                let mut exhausted = true;
+                for source in &sources {
+                    if !db::get_progress(&self.pool, query_id, source.name())
+                        .await?
+                        .1
+                    {
+                        exhausted = false;
+                        break;
+                    }
+                }
+                if exhausted && db::order_covers_members(&self.pool, query_id, order_id).await? {
+                    drop(builds);
+                    return self
+                        .serve_from_cache(
+                            query_id,
+                            order_id,
+                            base_kind.unwrap(),
+                            start,
+                            count,
+                            &sources,
+                            after_sequence,
+                        )
+                        .await;
+                }
             }
 
             let target_order_id = match base_order_id {
@@ -1720,6 +1805,207 @@ mod test {
             .unwrap();
         db::create_schema(&pool).await.unwrap();
         MergedCache::new(pool, "test", Arc::new(NoopRanker))
+    }
+
+    struct ContinuedSource {
+        starts: StdMutex<Vec<usize>>,
+        terminal: bool,
+        stuck: bool,
+    }
+
+    #[async_trait]
+    impl EngineSource<TestRow> for ContinuedSource {
+        fn name(&self) -> &'static str {
+            "continued"
+        }
+        async fn fetch_page(
+            &self,
+            _query: &str,
+            _start: usize,
+        ) -> Result<Vec<TestRow>, EngineOutcome> {
+            unreachable!()
+        }
+        async fn fetch_batch(
+            &self,
+            _query: &str,
+            start: usize,
+        ) -> Result<FetchedPage<TestRow>, EngineOutcome> {
+            self.starts.lock().unwrap().push(start);
+            Ok(FetchedPage {
+                rows: if self.terminal && start == 37 {
+                    vec![row("found")]
+                } else {
+                    vec![]
+                },
+                next_start: if self.stuck { start } else { start + 37 },
+                exhausted: Some(self.terminal && start == 37),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_pages_continue_through_held_and_incremental_builds() {
+        for hold in [None, Some(Duration::from_secs(30))] {
+            let mut cache = test_cache().await;
+            if let Some(hold) = hold {
+                cache = cache.with_first_window_hold(hold);
+            }
+            let source = Arc::new(ContinuedSource {
+                starts: StdMutex::new(vec![]),
+                terminal: true,
+                stuck: false,
+            });
+            let result = cache
+                .get_or_extend(
+                    "filtered",
+                    &one_source(source.clone()),
+                    0,
+                    10,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(*source.starts.lock().unwrap(), vec![0, 37]);
+            assert_eq!(result.rows[0].value.url, "found");
+            assert!(!result.has_more);
+            cache
+                .get_or_extend(
+                    "filtered",
+                    &one_source(source.clone()),
+                    0,
+                    10,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(source.starts.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_and_endless_continuations_are_bounded() {
+        for stuck in [false, true] {
+            let cache = test_cache().await;
+            let source = Arc::new(ContinuedSource {
+                starts: StdMutex::new(vec![]),
+                terminal: false,
+                stuck,
+            });
+            let result = cache
+                .get_or_extend(
+                    "bounded",
+                    &one_source(source.clone()),
+                    0,
+                    10,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                source.starts.lock().unwrap().len(),
+                if stuck { 1 } else { MAX_ROUNDS }
+            );
+            assert!(result.has_more);
+            if stuck {
+                assert!(matches!(
+                    result.engine_outcomes[0].1,
+                    EngineOutcome::Failed(_)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_short_and_empty_windows_reuse_existing_orders() {
+        for rows in [vec![], vec![row("one"), row("two"), row("three")]] {
+            let cache = test_cache().await;
+            let source = ScriptedSource::new("short", vec![rows.clone()]);
+            let sources = one_source(source.clone());
+            let first = cache
+                .get_or_extend("short", &sources, 0, 10, Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert!(!first.has_more);
+            let orders: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
+                .fetch_one(&cache.pool)
+                .await
+                .unwrap();
+            let calls = source.calls.load(Ordering::SeqCst);
+            for _ in 0..5 {
+                let cached = cache
+                    .get_or_extend("short", &sources, 0, 10, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                assert_eq!(cached.rows.len(), rows.len());
+                assert!(!cached.has_more);
+                assert!(!cached.is_owner);
+            }
+            assert_eq!(source.calls.load(Ordering::SeqCst), calls);
+            let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
+                .fetch_one(&cache.pool)
+                .await
+                .unwrap();
+            assert_eq!(after, orders);
+            let recovered = ScriptedSource::new("recovered", vec![vec![row("new")]]);
+            let result = cache
+                .get_or_extend(
+                    "short",
+                    &one_source(recovered),
+                    0,
+                    10,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.rows.len(), rows.len() + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn query_rejection_exhausts_only_that_query() {
+        struct RejectQuery;
+        #[async_trait]
+        impl EngineSource<TestRow> for RejectQuery {
+            fn name(&self) -> &'static str {
+                "reject-query"
+            }
+            async fn fetch_page(
+                &self,
+                query: &str,
+                start: usize,
+            ) -> Result<Vec<TestRow>, EngineOutcome> {
+                if query == "bad" {
+                    Err(EngineOutcome::QueryRejected("invalid parameters".into()))
+                } else {
+                    Ok(if start == 0 {
+                        vec![row("valid")]
+                    } else {
+                        vec![]
+                    })
+                }
+            }
+        }
+        let cache = test_cache().await;
+        let sources = one_source(Arc::new(RejectQuery));
+        let rejected = cache
+            .get_or_extend("bad", &sources, 0, 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(!rejected.has_more);
+        assert!(matches!(
+            rejected.engine_outcomes[0].1,
+            EngineOutcome::QueryRejected(_)
+        ));
+        let repeated = cache
+            .get_or_extend("bad", &sources, 0, 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(repeated.engine_outcomes.is_empty());
+        let valid = cache
+            .get_or_extend("good", &sources, 0, 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(valid.rows[0].value.url, "valid");
     }
 
     async fn test_cache_with_ranker(ranker: Arc<dyn Ranker<TestRow>>) -> MergedCache<TestRow> {

@@ -142,8 +142,6 @@ struct Continue {
 struct ApiError {
     #[serde(default)]
     code: String,
-    #[serde(default)]
-    info: String,
 }
 
 #[derive(Deserialize)]
@@ -275,10 +273,7 @@ pub fn parse_response(json: &str) -> Result<Vec<RawResult>, EngineError> {
 /// the same logic from a fixture string.
 fn to_results(response: Response) -> Result<Vec<RawResult>, EngineError> {
     if let Some(error) = &response.error {
-        return Err(EngineError::ParseError(format!(
-            "{ENGINE} API error {}: {}",
-            error.code, error.info
-        )));
+        return Err(crate::mediawiki_error(ENGINE, &error.code));
     }
 
     let Some(query) = response.query else {
@@ -490,7 +485,39 @@ mod test {
         let json =
             r#"{"error":{"code":"nosrsearch","info":"The \"srsearch\" parameter must be set."}}"#;
         let err = parse_response(json).unwrap_err();
-        assert!(matches!(err, EngineError::ParseError(ref m) if m.contains("nosrsearch")));
+        assert!(matches!(err, EngineError::QueryRejected(_)));
+    }
+
+    #[test]
+    fn service_errors_remain_failures_without_exposing_query_details() {
+        for code in [
+            "maxlag",
+            "internal_api_error",
+            "cirrussearch-regex-too-busy-error",
+            "unknown",
+        ] {
+            let body = serde_json::json!({"error":{"code":code,"info":"private query contents"}})
+                .to_string();
+            let error = parse_response(&body).unwrap_err();
+            assert!(matches!(error, EngineError::ParseError(_)));
+            assert!(!error.to_string().contains("private query"));
+        }
+    }
+
+    #[test]
+    fn malformed_search_syntax_does_not_signal_engine_failure() {
+        for code in [
+            "badvalue",
+            "cirrussearch-parse-error",
+            "cirrussearch-query-too-long",
+            "cirrussearch-regex-syntax-error",
+        ] {
+            let body = serde_json::json!({"error":{"code":code,"info":"private query contents"}})
+                .to_string();
+            let error = parse_response(&body).unwrap_err();
+            assert!(matches!(error, EngineError::QueryRejected(_)));
+            assert!(!error.to_string().contains("private query"));
+        }
     }
 
     #[ignore]
