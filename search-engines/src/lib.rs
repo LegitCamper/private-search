@@ -22,6 +22,7 @@ mod brave;
 mod commons;
 mod duckduckgo;
 pub mod proxy;
+pub mod searxng;
 pub mod sites;
 mod wiby;
 
@@ -54,6 +55,12 @@ pub struct RawImage {
 
 pub struct ImagePage {
     pub rows: Vec<RawImage>,
+    pub next_start: usize,
+    pub exhausted: Option<bool>,
+}
+
+pub struct ResultPage {
+    pub rows: Vec<RawResult>,
     pub next_start: usize,
     pub exhausted: Option<bool>,
 }
@@ -167,6 +174,20 @@ pub trait EngineInfo: Clone + Send {
 
 #[async_trait]
 pub trait SearchEngine: EngineInfo + Clone + Send {
+    async fn search_result_page(
+        &self,
+        query: &str,
+        start: usize,
+        count: usize,
+    ) -> Result<ResultPage, EngineError> {
+        let rows = self.search_results(query, start, count).await?;
+        Ok(ResultPage {
+            next_start: self.next_start(start, rows.len()),
+            rows,
+            exhausted: None,
+        })
+    }
+
     /// The fixed upstream page size, for every engine whose cursor is a page
     /// (or whole-page offset) rather than a count of rows we happened to keep.
     /// Declaring it is what keeps pagination alive: an engine that returns 20

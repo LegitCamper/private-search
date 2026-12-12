@@ -6,6 +6,8 @@ cache.db-shm
 data/
 /main
 node_modules/
+__pycache__/
+searxng/native/target/
 # Engine HTML fixtures are committed deliberately so CI can detect upstream
 # markup changes (e.g. a redesigned results page) without hitting the network.
 

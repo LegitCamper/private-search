@@ -105,6 +105,10 @@ fn build_rocket() -> Rocket<Build> {
 #[rocket::main]
 #[expect(clippy::result_large_err, reason = "signature is fixed by rocket")]
 async fn main() -> Result<(), rocket::Error> {
+    if let Err(error) = private_search_engines::initialize_backend() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     init_db().await;
 
     build_rocket().ignite().await?.launch().await?;
@@ -236,6 +240,7 @@ fn index() -> Template {
         context! {
             title: "Homepage",
             version: VERSION,
+            source_archive_url: std::env::var("SOURCE_ARCHIVE_URL").ok(),
         },
     )
 }

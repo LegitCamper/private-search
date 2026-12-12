@@ -30,6 +30,8 @@ use search_cache::{
     CacheEvent, CacheSubscription, CacheableRow, EngineOutcome, EngineSource, MergedCache,
     MergedRowResult, OrderKind, Ranker, SequencedCacheEvent,
 };
+pub use search_engines::searxng::initialize as initialize_backend;
+use search_engines::searxng::{self, Searxng};
 use search_engines::{
     ArchWiki, Brave, Codeberg, CratesIo, DockerHub, DuckDuckGo, EngineInfo, GitHub, GitLab, GoPkg,
     HackerNews, HexPm, ImageEngine, Lobsters, MavenCentral, Mdn, NixPackages, Npm, NuGet,
@@ -166,10 +168,10 @@ async fn wait_for_engine(engine: &'static str) -> Result<(), String> {
         ));
     }
     let gate = match engine {
-        "Brave" => &BRAVE,
-        "DuckDuckGo" => &DUCKDUCKGO,
-        "Wiby" => &WIBY,
-        "Wikimedia Commons" => &COMMONS,
+        "Brave" | "brave" | "brave.images" => &BRAVE,
+        "DuckDuckGo" | "duckduckgo" | "duckduckgo images" => &DUCKDUCKGO,
+        "Wiby" | "wiby" => &WIBY,
+        "Wikimedia Commons" | "wikicommons.images" => &COMMONS,
         _ => return Ok(()),
     };
     tokio::time::timeout(
@@ -361,7 +363,9 @@ impl From<&EngineOutcome> for EngineStatus {
             EngineOutcome::Failed(msg) => EngineStatus::Failed(msg.clone()),
             EngineOutcome::QueryRejected(msg) => EngineStatus::Failed(msg.clone()),
             EngineOutcome::Blocked { message, .. } => EngineStatus::Failed(message.clone()),
-            EngineOutcome::Deferred(msg) => EngineStatus::CoolingDown(msg.clone()),
+            EngineOutcome::Deferred(msg) | EngineOutcome::PaginationExpired(msg) => {
+                EngineStatus::CoolingDown(msg.clone())
+            }
         }
     }
 }
@@ -683,7 +687,9 @@ fn source_error(error: search_engines::EngineError) -> EngineOutcome {
         search_engines::EngineError::QueryRejected(message) => {
             EngineOutcome::QueryRejected(message)
         }
-        search_engines::EngineError::PaginationExpired(message) => EngineOutcome::Deferred(message),
+        search_engines::EngineError::PaginationExpired(message) => {
+            EngineOutcome::PaginationExpired(message)
+        }
         error @ search_engines::EngineError::Blocked {
             retry_after: Some(retry_after),
             ..
@@ -710,7 +716,9 @@ fn record_source_outcome(engine: &'static str, started: Instant, outcome: &Engin
             record_failure_with_retry(engine, *retry_after)
         }
         EngineOutcome::Failed(_) | EngineOutcome::TimedOut => record_failure(engine),
-        EngineOutcome::Deferred(_) | EngineOutcome::QueryRejected(_) => {}
+        EngineOutcome::Deferred(_)
+        | EngineOutcome::PaginationExpired(_)
+        | EngineOutcome::QueryRejected(_) => {}
     }
 }
 
@@ -754,17 +762,29 @@ where
         query: &str,
         start: usize,
     ) -> Result<Vec<CachedResult>, EngineOutcome> {
+        Ok(self.fetch_batch(query, start).await?.rows)
+    }
+
+    async fn fetch_batch(
+        &self,
+        query: &str,
+        start: usize,
+    ) -> Result<search_cache::FetchedPage<CachedResult>, EngineOutcome> {
         self.engine
-            .search_results(query, start, ENGINE_PAGE_HINT)
+            .search_result_page(query, start, ENGINE_PAGE_HINT)
             .await
-            .map(|rows| {
-                rows.into_iter()
+            .map(|page| search_cache::FetchedPage {
+                next_start: page.next_start,
+                exhausted: page.exhausted,
+                rows: page
+                    .rows
+                    .into_iter()
                     .map(|r| CachedResult {
                         url: r.url,
                         title: r.title,
                         description: r.description,
                     })
-                    .collect()
+                    .collect(),
             })
             .map_err(source_error)
     }
@@ -828,6 +848,7 @@ where
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchEngines {
+    Searxng(Searxng),
     Brave,
     DuckDuckGo,
     Wiby,
@@ -885,6 +906,7 @@ impl SearchEngines {
 
     fn name(self) -> &'static str {
         match self {
+            Self::Searxng(engine) => engine.name(),
             Self::Brave => Brave.name(),
             Self::DuckDuckGo => DuckDuckGo.name(),
             Self::Wiby => Wiby.name(),
@@ -918,6 +940,7 @@ impl SearchEngines {
             };
         }
         match self {
+            Self::Searxng(engine) => source!(engine),
             Self::Brave => source!(Brave),
             Self::DuckDuckGo => source!(DuckDuckGo),
             Self::Wiby => source!(Wiby),
@@ -961,6 +984,18 @@ impl SearchProfile {
     /// Fixed per-profile fanout. Deliberately narrow: fewer engines per
     /// category means less traffic per engine and so fewer bot-wall bans.
     pub fn engines(self) -> Vec<SearchEngines> {
+        if let Some(config) = searxng::config() {
+            let profile = match self {
+                Self::General => "general",
+                Self::Tech => "tech",
+                Self::Programming => "programming",
+            };
+            return config
+                .engines(profile)
+                .into_iter()
+                .map(SearchEngines::Searxng)
+                .collect();
+        }
         match self {
             Self::General => vec![
                 SearchEngines::Brave,
@@ -983,11 +1018,11 @@ impl SearchProfile {
     /// The legacy `text` namespace is intentionally abandoned — its stored
     /// order was built with the old routing and unconditional boosts.
     fn namespace(self) -> &'static str {
-        match self {
+        searxng::cache_namespace(match self {
             Self::General => "text-general",
             Self::Tech => "text-tech",
             Self::Programming => "text-programming",
-        }
+        })
     }
 
     /// GitHub/registry domains only deserve a boost when that's what the
@@ -1000,6 +1035,7 @@ impl SearchProfile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageEngines {
+    Searxng(Searxng),
     Brave,
     WikimediaCommons,
 }
@@ -1007,11 +1043,19 @@ pub enum ImageEngines {
 impl ImageEngines {
     /// Every known image-search engine; the default set for [`ImageSearchBuilder`].
     pub fn all() -> Vec<Self> {
+        if let Some(config) = searxng::config() {
+            return config
+                .engines("images")
+                .into_iter()
+                .map(Self::Searxng)
+                .collect();
+        }
         vec![Self::Brave, Self::WikimediaCommons]
     }
 
     fn name(self) -> &'static str {
         match self {
+            Self::Searxng(engine) => engine.name(),
             Self::Brave => Brave.name(),
             Self::WikimediaCommons => WikimediaCommons.name(),
         }
@@ -1019,6 +1063,7 @@ impl ImageEngines {
 
     fn source(self) -> Arc<dyn EngineSource<CachedImage>> {
         match self {
+            Self::Searxng(engine) => Arc::new(ImageSource(engine)),
             Self::Brave => Arc::new(ImageSource(Brave)),
             Self::WikimediaCommons => Arc::new(ImageSource(WikimediaCommons)),
         }
@@ -1059,7 +1104,11 @@ async fn image_cache() -> &'static MergedCache<CachedImage> {
     IMAGE_CACHE
         .get_or_init(|| async {
             let pool = search_cache::shared_pool().await.clone();
-            MergedCache::new(pool, "image", Arc::new(ProviderOrderRanker))
+            MergedCache::new(
+                pool,
+                searxng::cache_namespace("image"),
+                Arc::new(ProviderOrderRanker),
+            )
         })
         .await
 }
@@ -1112,7 +1161,9 @@ fn record_outcomes<E: Copy>(
                 EngineOutcome::Blocked { retry_after, .. } => {
                     record_failure_with_retry(name, *retry_after)
                 }
-                EngineOutcome::Deferred(_) | EngineOutcome::QueryRejected(_) => {}
+                EngineOutcome::Deferred(_)
+                | EngineOutcome::PaginationExpired(_)
+                | EngineOutcome::QueryRejected(_) => {}
             }
         }
     }
@@ -1890,7 +1941,7 @@ mod test {
         let outcome = source_error(search_engines::EngineError::PaginationExpired(
             "expired".into(),
         ));
-        assert!(matches!(outcome, EngineOutcome::Deferred(_)));
+        assert!(matches!(outcome, EngineOutcome::PaginationExpired(_)));
         record_outcomes(&[name], |name| name, &[(name.into(), outcome)]);
         assert!(cooldown_remaining(name).is_none());
     }

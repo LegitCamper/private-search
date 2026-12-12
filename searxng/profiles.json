@@ -1,0 +1,6 @@
+{
+  "general": ["brave", "duckduckgo", "wiby"],
+  "tech": ["hackernews", "lobste.rs"],
+  "programming": ["github", "crates.io"],
+  "images": ["brave.images", "wikicommons.images"]
+}

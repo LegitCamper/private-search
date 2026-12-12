@@ -11,13 +11,34 @@ You can deploy your own instance using Docker with a single command:
 ```bash
 docker run -d \
   -p 8080:8080 \
-  -v private-search:/app/data \
-  ghcr.io/legitcamper/private-search
+  -v private-search:/data \
+  ghcr.io/legitcamper/private-search:edge
 ```
 
 http://localhost:8080
 
+Containers now retain the Rust frontend, API, cache and ranking, but delegate
+provider requests and engine parsing to the pinned `vendor/searxng` submodule.
+Measured Rust bracket-scanning and compact-object conversion helpers run inside
+each Python worker, with upstream fallback for unsupported syntax. Engine source
+files remain unchanged; no Python-to-Rust engine translation or Nuitka build is
+required. The upstream frontend is not loaded or served.
+
+`edge` follows upstream SearXNG after tests, every six hours. `latest` uses the
+submodule revision committed on `main`. Publishing an image does not update a
+running container: pull and recreate it, or configure your deployment's updater.
+Neither channel changes until its entire validation pipeline passes.
+
+See [SearXNG deployment and configuration](searxng/README.md) for engine profiles,
+source builds, tests, update gates and rollback. The schedule becomes active when
+the workflow reaches `main`; this checkout does not publish anything by itself.
+
 ## Reliable Web Search
+
+This section's API-key and proxy switches describe the retained **Rust-only
+adapters**, used by `cargo run` without `SEARXNG_URL`. Container deployments use
+SearXNG engine settings instead; `BRAVE_SEARCH_API_KEY` does not configure those
+engines. Select and configure upstream API engines in the SearXNG settings file.
 
 Set `BRAVE_SEARCH_API_KEY` to use Brave's supported web and image search APIs
 instead of scraping Brave's HTML pages. Supply a subscription with access to
@@ -68,6 +89,9 @@ reported as busy (retry in 5s) rather than holding the request open, and a
 cooldown that starts while waiting cancels the fetch before it goes out.
 
 ## Engines
+
+The following adapter inventory describes Rust-only mode. Container profiles
+are configurable in `searxng/profiles.json`; default sets are listed in its README.
 
 General web results come from Brave, DuckDuckGo, Wikipedia and Wiby. Wiby
 indexes the small, lightweight web — it adds an independent source that is
@@ -133,6 +157,18 @@ reference engine batch); both systems share upstream egress and reputation.
 Reference malformed URLs are reported separately from app assertions. Use
 browser checks for image decoding and controlled tests for upstream failures
 that did not occur during the live window.
+
+## SearXNG Engine Experiment
+
+An isolated [compiled SearXNG parser experiment](benchmarks/searxng/README.md)
+measures unchanged upstream engine code against a Nuitka-compiled build using
+captured responses. Run `bash benchmarks/searxng/run.sh`; it does not change
+the production search backend.
+
+Run `bash benchmarks/searxng/run-native.sh --rounds 10 --seconds 1 --output target/searxng-bench/native-converter-results.json` to also test
+PyO3 Rust parsing helpers against the same unchanged engines. This compares
+interpreted, compiled, and native-helper variants with output parity checks;
+results and limitations are documented in the experiment README.
 
 ## Upgrading
 

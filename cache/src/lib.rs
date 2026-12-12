@@ -169,6 +169,7 @@ pub enum EngineOutcome {
     TimedOut,
     /// Not an upstream failure; preserve progress without starting a cooldown.
     Deferred(String),
+    PaginationExpired(String),
 }
 
 pub struct ExtendResult<R> {
@@ -801,6 +802,9 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
             Ok((ns, ex)) => {
                 state.next_start.insert(src.name(), ns);
                 state.exhausted.insert(src.name(), ex);
+                if ns == 0 {
+                    state.source_urls.remove(src.name());
+                }
             }
             Err(e) => {
                 build.emit(CacheEvent::Error(e.to_string())).await;
@@ -815,6 +819,7 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
     // back-to-back is exactly the traffic pattern that gets an IP
     // bot-walled. They retry fresh on the next call/build instead.
     let mut failed_this_call: HashSet<&'static str> = HashSet::new();
+    let mut restarted_this_call: HashSet<&'static str> = HashSet::new();
 
     for round in 0..MAX_ROUNDS {
         if !build.has_subscribers().await {
@@ -1098,7 +1103,11 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                         .await;
                 }
                 Err(outcome) => {
-                    if matches!(outcome, EngineOutcome::QueryRejected(_)) {
+                    let restart = matches!(outcome, EngineOutcome::PaginationExpired(_))
+                        && state.next_start[name] > 0
+                        && restarted_this_call.insert(name);
+                    if restart || matches!(outcome, EngineOutcome::QueryRejected(_)) {
+                        let next_start = if restart { 0 } else { state.next_start[name] };
                         let commit = db::commit_engine_round::<R>(
                             &pool,
                             db::EngineRoundCommit {
@@ -1106,8 +1115,8 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                                 order_id,
                                 start_position: state.position,
                                 engine_name: name,
-                                next_start: state.next_start[name],
-                                exhausted: true,
+                                next_start,
+                                exhausted: !restart,
                                 fetched_at: chrono::Utc::now().naive_utc(),
                                 fresh: Vec::new(),
                                 rediscovered: Vec::new(),
@@ -1119,10 +1128,16 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                             remove_build_from_registry(&registry, registry_key, &build).await;
                             return;
                         }
-                        state.exhausted.insert(name, true);
+                        state.next_start.insert(name, next_start);
+                        state.exhausted.insert(name, !restart);
+                        if restart {
+                            state.source_urls.remove(name);
+                        }
                     }
                     log::warn!("source \"{name}\": {outcome:?}");
-                    failed_this_call.insert(name);
+                    if !restart {
+                        failed_this_call.insert(name);
+                    }
                     build
                         .emit(CacheEvent::Engine {
                             engine: name.to_string(),
@@ -2511,6 +2526,128 @@ mod test {
             .unwrap();
         assert_eq!(result.rows[0].value.url, "new");
         assert_eq!(late.calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct ExpiringSource {
+        starts: StdMutex<Vec<usize>>,
+        expirations: AtomicUsize,
+        explicit_exhaustion: bool,
+    }
+
+    #[async_trait]
+    impl EngineSource<TestRow> for ExpiringSource {
+        fn name(&self) -> &'static str {
+            "Expiring"
+        }
+
+        async fn fetch_page(&self, _: &str, _: usize) -> Result<Vec<TestRow>, EngineOutcome> {
+            unreachable!("fetch_batch owns cursor state")
+        }
+
+        async fn fetch_batch(
+            &self,
+            _: &str,
+            start: usize,
+        ) -> Result<FetchedPage<TestRow>, EngineOutcome> {
+            self.starts.lock().unwrap().push(start);
+            if start > 0
+                && self
+                    .expirations
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                        remaining.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return Err(EngineOutcome::PaginationExpired("expired".into()));
+            }
+            Ok(FetchedPage {
+                rows: vec![row(if start == 0 { "first" } else { "second" })],
+                next_start: start + 1,
+                exhausted: self.explicit_exhaustion.then_some(start > 0),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_cursor_restarts_once_without_losing_or_reordering_cached_rows() {
+        for (hold, explicit_exhaustion) in [
+            (Duration::ZERO, true),
+            (Duration::ZERO, false),
+            (Duration::from_millis(100), true),
+            (Duration::from_millis(100), false),
+        ] {
+            let cache = test_cache().await.with_first_window_hold(hold);
+            let source = Arc::new(ExpiringSource {
+                starts: StdMutex::new(Vec::new()),
+                expirations: AtomicUsize::new(1),
+                explicit_exhaustion,
+            });
+            cache
+                .get_or_extend(
+                    "q",
+                    &one_source(source.clone()),
+                    0,
+                    1,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+            let result = cache
+                .get_or_extend(
+                    "q",
+                    &one_source(source.clone()),
+                    1,
+                    1,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.rows[0].value.url, "second");
+            assert_eq!(*source.starts.lock().unwrap(), [0, 1, 0, 1]);
+            assert_eq!(result.has_more, !explicit_exhaustion);
+            let cached = cache
+                .get_or_extend("q", &one_source(source), 0, 2, Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(
+                cached
+                    .rows
+                    .iter()
+                    .map(|item| item.value.url.as_str())
+                    .collect::<Vec<_>>(),
+                ["first", "second"]
+            );
+            assert!(cached.rows.iter().all(|item| item.cached));
+        }
+    }
+
+    #[tokio::test]
+    async fn repeatedly_expiring_cursor_is_bounded_and_remains_retryable() {
+        let cache = test_cache().await;
+        let source = Arc::new(ExpiringSource {
+            starts: StdMutex::new(Vec::new()),
+            expirations: AtomicUsize::new(usize::MAX),
+            explicit_exhaustion: true,
+        });
+        let result = cache
+            .get_or_extend(
+                "q",
+                &one_source(source.clone()),
+                0,
+                2,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*source.starts.lock().unwrap(), [0, 1, 0, 1]);
+        assert_eq!(result.rows.len(), 1);
+        assert!(result.has_more);
+        source.expirations.store(0, Ordering::SeqCst);
+        let recovered = cache
+            .get_or_extend("q", &one_source(source), 1, 1, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(recovered.rows[0].value.url, "second");
     }
 
     struct PagedSource {
