@@ -1,10 +1,12 @@
+use crate::search_config::{Category, SearchConfig, SearchOptions};
 use crate::{
     EngineError, EngineInfo, ImageEngine, ImagePage, RawImage, RawResult, ResultPage, SearchEngine,
 };
 use async_trait::async_trait;
 use reqwest::{Client, Url, header, redirect::Policy};
 use serde::Deserialize;
-use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{sync::OnceLock, time::Duration};
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 static CONFIG: OnceLock<Result<Option<Config>, String>> = OnceLock::new();
@@ -12,8 +14,8 @@ static CONFIG: OnceLock<Result<Option<Config>, String>> = OnceLock::new();
 pub struct Config {
     client: Client,
     endpoint: Url,
-    profiles: BTreeMap<String, Vec<String>>,
-    namespaces: BTreeMap<String, String>,
+    pub settings: SearchConfig,
+    namespace: String,
 }
 
 fn load_config() -> Result<Option<Config>, String> {
@@ -34,14 +36,17 @@ fn load_config() -> Result<Option<Config>, String> {
         return Err("SEARXNG_URL must be an HTTP loopback origin without credentials".into());
     }
     endpoint.set_path("/search");
-    let profiles = match std::env::var("SEARXNG_PROFILES") {
-        Ok(path) => std::fs::read_to_string(path).map_err(|_| "Cannot read SEARXNG_PROFILES")?,
-        Err(std::env::VarError::NotPresent) => {
-            include_str!("../../searxng/profiles.json").to_owned()
+    if std::env::var_os("SEARXNG_PROFILES").is_some() {
+        return Err("SEARXNG_PROFILES was replaced by PRIVATE_SEARCH_CONFIG (TOML)".into());
+    }
+    let settings = match std::env::var("PRIVATE_SEARCH_CONFIG") {
+        Ok(path) => {
+            std::fs::read_to_string(path).map_err(|_| "Cannot read PRIVATE_SEARCH_CONFIG")?
         }
-        Err(_) => return Err("Invalid SEARXNG_PROFILES".into()),
+        Err(std::env::VarError::NotPresent) => include_str!("../../private-search.toml").to_owned(),
+        Err(_) => return Err("Invalid PRIVATE_SEARCH_CONFIG".into()),
     };
-    let profiles = parse_profiles(&profiles)?;
+    let settings = SearchConfig::parse(&settings)?;
     let token = std::env::var("SEARXNG_TOKEN").map_err(|_| "SEARXNG_TOKEN is required")?;
     if token.len() < 32 {
         return Err("SEARXNG_TOKEN must contain at least 32 characters".into());
@@ -58,48 +63,16 @@ fn load_config() -> Result<Option<Config>, String> {
         .default_headers(headers)
         .build()
         .map_err(|_| "Cannot build SearXNG client")?;
-    let identity = serde_json::to_string(&profiles).map_err(|_| "Invalid profiles")?;
+    let identity = serde_json::to_string(&settings).map_err(|_| "Invalid search config")?;
     let epoch = std::env::var("SEARXNG_CACHE_EPOCH").unwrap_or_default();
-    let namespaces = ["text-general", "text-tech", "text-programming", "image"]
-        .into_iter()
-        .map(|name| {
-            (
-                name.to_owned(),
-                format!("searxng-v1:{name}:{endpoint}:{epoch}:{identity}"),
-            )
-        })
-        .collect();
+    let identity = format!("{:x}", Sha256::digest(identity));
+    let namespace = format!("searxng-v2:{endpoint}:{epoch}:{identity}");
     Ok(Some(Config {
         client,
         endpoint,
-        profiles,
-        namespaces,
+        settings,
+        namespace,
     }))
-}
-
-fn parse_profiles(value: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let profiles: BTreeMap<String, Vec<String>> =
-        serde_json::from_str(value).map_err(|_| "Invalid profiles JSON")?;
-    if profiles.len() != 4
-        || ["general", "tech", "programming", "images"]
-            .iter()
-            .any(|key| !profiles.contains_key(*key))
-    {
-        return Err("Profiles must define general, tech, programming and images".into());
-    }
-    for engines in profiles.values() {
-        if engines.is_empty()
-            || engines.len() > 16
-            || engines.iter().enumerate().any(|(index, name)| {
-                name.trim().is_empty() || name.len() > 128 || engines[..index].contains(name)
-            })
-        {
-            return Err(
-                "Profiles require 1..16 unique engine names, at most 128 bytes each".into(),
-            );
-        }
-    }
-    Ok(profiles)
 }
 
 pub fn initialize() -> Result<(), String> {
@@ -119,24 +92,26 @@ pub fn config() -> Option<&'static Config> {
 }
 
 impl Config {
-    pub fn engines(&'static self, profile: &str) -> Vec<Searxng> {
-        self.profiles[profile]
+    pub fn engines(&self, category: &'static Category, options: SearchOptions) -> Vec<Searxng> {
+        category
+            .engines
             .iter()
-            .map(|name| Searxng { name })
+            .map(|name| Searxng { name, options })
             .collect()
     }
-}
 
-pub fn cache_namespace(legacy: &'static str) -> &'static str {
-    match config() {
-        Some(config) => &config.namespaces[legacy],
-        None => legacy,
+    pub fn cache_namespace(&self, category: &Category, options: SearchOptions) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.namespace, category.id, options.language, options.safesearch, options.time_range
+        )
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Searxng {
     pub name: &'static str,
+    pub options: SearchOptions,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +141,8 @@ impl Searxng {
         }
         let payload = serde_json::to_vec(&serde_json::json!({
             "query": query, "engine": self.name, "page": start + 1, "kind": kind,
+            "language": self.options.language, "safesearch": self.options.safesearch,
+            "time_range": self.options.time_range,
         }))
         .map_err(|_| EngineError::ParseError("Cannot encode SearXNG request".into()))?;
         let response = config
@@ -303,9 +280,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_namespace_separates_every_filter_and_category() {
+        let config = Config {
+            client: Client::new(),
+            endpoint: Url::parse("http://127.0.0.1:8888/search").unwrap(),
+            settings: SearchConfig::parse(include_str!("../../private-search.toml")).unwrap(),
+            namespace: "fixture-config".into(),
+        };
+        let mut namespaces = std::collections::HashSet::new();
+        for category in &config.settings.category {
+            for language in ["all", "en", "de"] {
+                for safesearch in 0..=2 {
+                    for time_range in crate::search_config::TIME_RANGES {
+                        assert!(namespaces.insert(config.cache_namespace(
+                            category,
+                            SearchOptions {
+                                language,
+                                safesearch,
+                                time_range
+                            }
+                        )));
+                    }
+                }
+            }
+        }
+        assert_eq!(namespaces.len(), 7 * 3 * 3 * 5);
+    }
+
+    #[test]
     fn validates_protocol_and_pagination() {
-        assert!(parse_profiles(include_str!("../../searxng/profiles.json")).is_ok());
-        assert!(parse_profiles("{}").is_err());
         assert!(decode_page(br#"{"results":[],"exhausted":true}"#).is_ok());
         assert!(decode_page(br#"{"results":[],"exhausted":false}"#).is_err());
         assert!(decode_page(br#"{"error":"engine failed"}"#).is_err());
@@ -321,7 +324,14 @@ mod tests {
             let body = serde_json::to_vec(&serde_json::json!({"results":[{"url":url,"title":"","description":""}],"exhausted":false})).unwrap();
             assert!(decode_page(&body).is_err());
         }
-        assert_eq!(Searxng { name: "brave" }.next_start(2, 40), 3);
+        assert_eq!(
+            Searxng {
+                name: "brave",
+                options: SearchOptions::default()
+            }
+            .next_start(2, 40),
+            3
+        );
     }
 
     #[tokio::test]
@@ -359,6 +369,9 @@ mod tests {
                         assert_eq!(value["engine"], "brave");
                         assert_eq!(value["page"], 3);
                         assert_eq!(value["query"], "private-query");
+                        assert_eq!(value["language"], "en");
+                        assert_eq!(value["safesearch"], 2);
+                        assert_eq!(value["time_range"], "week");
                         break;
                     }
                 }
@@ -372,12 +385,19 @@ mod tests {
                     .build()
                     .unwrap(),
                 endpoint,
-                profiles: BTreeMap::new(),
-                namespaces: BTreeMap::new(),
+                settings: SearchConfig::parse(include_str!("../../private-search.toml")).unwrap(),
+                namespace: String::new(),
             };
-            let result = Searxng { name: "brave" }
-                .fetch_with(&config, "private-query", 2, "text")
-                .await;
+            let result = Searxng {
+                name: "brave",
+                options: SearchOptions {
+                    language: "en",
+                    safesearch: 2,
+                    time_range: "week",
+                },
+            }
+            .fetch_with(&config, "private-query", 2, "text")
+            .await;
             if status.starts_with("409") {
                 assert!(matches!(result, Err(EngineError::PaginationExpired(_))));
             } else if body.starts_with('{') {
@@ -426,14 +446,17 @@ mod tests {
                     .build()
                     .unwrap(),
                 endpoint,
-                profiles: BTreeMap::new(),
-                namespaces: BTreeMap::new(),
+                settings: SearchConfig::parse(include_str!("../../private-search.toml")).unwrap(),
+                namespace: String::new(),
             };
-            let error = Searxng { name: "brave" }
-                .fetch_with(&config, "private-query", 0, "text")
-                .await
-                .err()
-                .unwrap();
+            let error = Searxng {
+                name: "brave",
+                options: SearchOptions::default(),
+            }
+            .fetch_with(&config, "private-query", 0, "text")
+            .await
+            .err()
+            .unwrap();
             assert!(!error.to_string().contains("private-query"));
             server.await.unwrap();
         }

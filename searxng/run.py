@@ -52,13 +52,15 @@ def main():
     if len(environment["SEARXNG_SECRET"]) < 32:
         raise RuntimeError("SEARXNG_SECRET must contain at least 32 characters")
     environment.setdefault("SEARXNG_TOKEN", secrets.token_hex(32))
-    environment.setdefault("SEARXNG_PROFILES", str(ROOT / "profiles.json"))
+    if "SEARXNG_PROFILES" in environment:
+        raise RuntimeError("SEARXNG_PROFILES was replaced by PRIVATE_SEARCH_CONFIG (TOML)")
+    environment.setdefault("PRIVATE_SEARCH_CONFIG", str(ROOT.parent / "private-search.toml"))
     environment.setdefault("SEARXNG_SETTINGS_PATH", str(ROOT / "settings.yml"))
     environment.setdefault("SEARXNG_REVISION", "development")
     settings = Path(environment["SEARXNG_SETTINGS_PATH"]).read_bytes()
-    profiles = Path(environment["SEARXNG_PROFILES"]).read_bytes()
+    config = Path(environment["PRIVATE_SEARCH_CONFIG"]).read_bytes()
     identity = json.dumps([environment["SEARXNG_REVISION"], environment.get("SEARXNG_CACHE_EPOCH", ""), environment["SEARXNG_SECRET"]]).encode()
-    environment["SEARXNG_CACHE_EPOCH"] = hashlib.sha256(identity + settings + profiles).hexdigest()
+    environment["SEARXNG_CACHE_EPOCH"] = hashlib.sha256(identity + settings + config).hexdigest()
     environment["TMPDIR"] = str(data)
     environment["SEARXNG_URL"] = "http://127.0.0.1:8888"
     environment["GITHUB_REPOSITORY"] = "searxng/searxng"

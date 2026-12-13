@@ -1,6 +1,7 @@
 **
 !Cargo.toml
 !Cargo.lock
+!private-search.toml
 !Dockerfile
 !.dockerignore
 !.gitmodules

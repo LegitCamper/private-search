@@ -5,29 +5,16 @@
     <form action="/search" method="get">
       <input id="search-type" type="hidden" name="t" value="general">
       <input type="text" class="search-input" placeholder="Search for..." name="q" autocomplete="off" aria-label="Search query">
+      {{> filters}}
     </form>
   </div>
 
   <nav class="search-categories">
-    <a href="#" class="category" data-tab="general"
-      onclick="window.location.href='/search?q=' + encodeURIComponent(get_query()) + '&t=general'; return false;">
-      General
+    {{#each categories}}
+    <a href="{{href}}" class="category" data-tab="{{id}}" data-kind="{{kind}}">
+      {{label}}
     </a>
-
-    <a href="#" class="category" data-tab="tech"
-      onclick="window.location.href='/search?q=' + encodeURIComponent(get_query()) + '&t=tech'; return false;">
-      Tech
-    </a>
-
-    <a href="#" class="category" data-tab="programming"
-      onclick="window.location.href='/search?q=' + encodeURIComponent(get_query()) + '&t=programming'; return false;">
-      Programming
-    </a>
-
-    <a href="#" class="category" data-tab="images"
-      onclick="window.location.href='/search?q=' + encodeURIComponent(get_query()) + '&t=images'; return false;">
-      Images
-    </a>
+    {{/each}}
   </nav>
 </header>
 
@@ -61,7 +48,7 @@
 <script type="importmap">
   { "imports": { "/static/search-core.js": "/static/search-core.js?v={{version}}" } }
 </script>
-<script type="module" src="static/search.js?v={{version}}"></script>
+<script type="module" src="/static/search.js?v={{version}}"></script>
 
 {{/inline}}
 {{> layout}}

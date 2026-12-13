@@ -2,6 +2,7 @@ import {
   escapeHtml,
   safeUrl,
   getQueryParam,
+  copySearchFilters,
   skeletonsNeeded,
   canLoadNextPage,
   isWithinPreloadRange,
@@ -32,6 +33,7 @@ let renderedCount = 0;
 let polling = false;
 let batchLoading = false; // prevents multiple skeleton triggers
 let currentTab = "general";
+let currentKind = "text";
 let consecutiveFailures = 0;
 let hasMoreResults = true; // server said there could be another page; only fetch it once the user scrolls for it
 let lastBatchSize = 0; // distinct results rendered by the most recent page
@@ -59,7 +61,7 @@ const imageSkeletons = new SkeletonQueue();
 // How many results one page of the current tab asks for. The same number is
 // used for the request and for the placeholders drawn against it.
 function pageSize() {
-  return currentTab === "images" ? numImageSkels : numSearchSkels;
+  return currentKind === "images" ? numImageSkels : numSearchSkels;
 }
 
 function get_query() {
@@ -73,10 +75,13 @@ function url(u) {
 // Set active tab on page load
 function setActiveTab() {
   const params = new URLSearchParams(window.location.search);
-  currentTab = params.get("t") || "general";
+  currentTab = (params.get("t") || "general").toLowerCase();
 
   document.querySelectorAll(".search-categories .category").forEach(el => {
+    const target = copySearchFilters(location.search, new URLSearchParams({ q: get_query(), t: el.dataset.tab }));
+    el.href = `/search?${target}`;
     if (el.dataset.tab === currentTab) {
+      currentKind = el.dataset.kind;
       el.classList.add("active");
       el.setAttribute("aria-current", "page");
     } else {
@@ -84,11 +89,15 @@ function setActiveTab() {
       el.removeAttribute("aria-current");
     }
   });
+  for (const key of ["language", "safesearch", "time_range"]) {
+    const field = document.getElementById(`search-${key}`);
+    if (field && params.has(key)) field.value = params.get(key);
+  }
 }
 
 addEventListener("DOMContentLoaded", (event) => {
   setActiveTab()
-  if (currentTab === "images") {
+  if (currentKind === "images") {
       createImageSkeletons(pageSize());
   } else {
       createSearchSkeletons(pageSize());
@@ -214,6 +223,7 @@ async function streamResults(query) {
     start: currentPageStart,
     count: pageSize(),
   });
+  copySearchFilters(location.search, params);
   if (currentPageOrderToken !== null) {
     params.set("order", currentPageOrderToken);
   }
@@ -333,11 +343,11 @@ function renderResult(action) {
   lastBatchSize++;
 
   // Get or create skeleton
-  const skeleton = currentTab === "images"
+  const skeleton = currentKind === "images"
     ? imageSkeletons.next(() => makeImageSkeleton())
     : searchSkeletons.next(() => makeSearchSkeleton());
 
-  if (currentTab === "images") {
+  if (currentKind === "images") {
     renderImageResult(skeleton, result, !!result.cached);
   } else {
     renderSearchResult(skeleton, result, !!result.cached);
@@ -464,10 +474,10 @@ function finishSearch() {
   dropUnfilledSkeletons();
 
   if (renderedCount === 0) {
-    const container = document.querySelector(currentTab === "images" ? ".image-gallery" : ".results-container");
+    const container = document.querySelector(currentKind === "images" ? ".image-gallery" : ".results-container");
     const empty = document.createElement("p");
     empty.className = "empty-state";
-    empty.textContent = currentTab === "images" ? "No images found." : "No results found.";
+    empty.textContent = currentKind === "images" ? "No images found." : "No results found.";
     container.appendChild(empty);
   }
 }
@@ -527,7 +537,7 @@ function createImageSkeletons(count) {
 // way they will never be filled, and a stuck skeleton reads as "still loading"
 // forever.
 function dropUnfilledSkeletons() {
-  const queue = currentTab === "images" ? imageSkeletons : searchSkeletons;
+  const queue = currentKind === "images" ? imageSkeletons : searchSkeletons;
   queue.drain().forEach(sk => sk.remove());
 }
 
@@ -586,7 +596,7 @@ function loadNextPage() {
 
   lastBatchSize = 0; // Reset for the new page
 
-  if (currentTab === "images") {
+  if (currentKind === "images") {
     createImageSkeletons(skeletonsNeeded(imageSkeletons.length, pageSize()));
   } else {
     createSearchSkeletons(skeletonsNeeded(searchSkeletons.length, pageSize()));

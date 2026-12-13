@@ -22,6 +22,7 @@ mod brave;
 mod commons;
 mod duckduckgo;
 pub mod proxy;
+pub mod search_config;
 pub mod searxng;
 pub mod sites;
 mod wiby;

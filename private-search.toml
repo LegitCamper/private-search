@@ -1,0 +1,42 @@
+[search]
+language = "all"
+languages = ["all", "en", "de", "es", "fr", "ja", "zh"]
+safe_search = 1
+time_range = ""
+
+[[category]]
+id = "general"
+label = "General"
+engines = ["brave", "duckduckgo", "wiby"]
+
+[[category]]
+id = "tech"
+label = "Tech"
+engines = ["hackernews", "lobste.rs"]
+
+[[category]]
+id = "programming"
+label = "Programming"
+programmer_boost = true
+engines = ["github", "crates.io", "stackoverflow"]
+
+[[category]]
+id = "images"
+label = "Images"
+kind = "images"
+engines = ["brave.images", "wikicommons.images"]
+
+[[category]]
+id = "news"
+label = "News"
+engines = ["brave.news", "bing news", "wikinews"]
+
+[[category]]
+id = "science"
+label = "Science"
+engines = ["arxiv", "crossref"]
+
+[[category]]
+id = "books"
+label = "Books"
+engines = ["openlibrary"]

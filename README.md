@@ -33,6 +33,46 @@ See [SearXNG deployment and configuration](searxng/README.md) for engine profile
 source builds, tests, update gates and rollback. The schedule becomes active when
 the workflow reaches `main`; this checkout does not publish anything by itself.
 
+## Categories And Search API
+
+The container ships **General, Tech, Programming, Images, News, Science and Books**.
+Edit `private-search.toml` to change engine sets, tab labels/order, language choices
+and search defaults. Mount it with `PRIVATE_SEARCH_CONFIG=/config/search.toml`, then
+restart; no Rust rebuild is needed. Programming keeps developer-domain ranking
+and searches GitHub, crates.io and Stack Overflow by default.
+
+`GET /config` lists configured categories (IDs, labels, result kinds and engine
+names), allowed languages and defaults. The homepage and results page use that
+same configuration. Native form controls expose language, safe search and time
+range; no frontend framework or SearXNG JavaScript is loaded.
+
+```sh
+curl -G http://localhost:8080/query \
+  --data-urlencode 'tab=programming' --data-urlencode 'query=rust async' \
+  --data 'start=0&count=10&language=en&safesearch=1&time_range='
+curl -N -G http://localhost:8080/query/stream \
+  --data-urlencode 'tab=news' --data-urlencode 'query=space' \
+  --data 'start=0&count=10&language=en&safesearch=1&time_range=day'
+```
+
+`language`, `safesearch` and `time_range` are optional; omitted values use TOML
+defaults. Safe search accepts `0`, `1`, `2`; time range accepts an empty value
+(any time), `day`, `week`, `month`, `year`. Language must be in the configured
+allowlist. Invalid filters return HTTP 400 JSON. Provider support varies:
+safe search is not a universal content guarantee, and upstream skips engines
+without time-range support when a time range is requested.
+
+`/query` preserves its single-key response envelope, e.g. `{"Programming": {...}}`;
+custom categories use their configured label. SSE event shapes stay unchanged.
+Results, order tokens and provider cursors are isolated by search filters and
+configuration. Changing filters starts a fresh search; do not reuse `order` or
+`after` across them. Query responses use `Cache-Control: no-store`; the private
+server-side SQLite cache still serves warm results without contacting providers.
+
+Rust-only mode retains its original four tabs; `/config` returns `search: null`.
+TOML engine selection and search filters require the SearXNG bridge. Explicit
+filter requests in Rust-only mode return HTTP 400 rather than being ignored.
+
 ## Reliable Web Search
 
 This section's API-key and proxy switches describe the retained **Rust-only
@@ -91,7 +131,7 @@ cooldown that starts while waiting cancels the fetch before it goes out.
 ## Engines
 
 The following adapter inventory describes Rust-only mode. Container profiles
-are configurable in `searxng/profiles.json`; default sets are listed in its README.
+are configurable in `private-search.toml`; default sets are listed in its README.
 
 General web results come from Brave, DuckDuckGo, Wikipedia and Wiby. Wiby
 indexes the small, lightweight web — it adds an independent source that is

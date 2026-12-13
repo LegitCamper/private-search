@@ -79,6 +79,7 @@ jobs:
         run: |
           GITHUB_REPOSITORY=searxng/searxng GITHUB_REF_NAME="$SEARXNG_REVISION" \
             python benchmarks/searxng/test_native.py --native-dir target/native-module
+          python searxng/test_config.py
           python searxng/test_supervisor.py
           python searxng/test_runtime.py
       - uses: actions/setup-node@v4

@@ -1,0 +1,24 @@
+{{#if filters}}
+<details class="search-filters">
+  <summary>Search filters</summary>
+  <div class="filter-fields">
+    <label for="search-language">Language
+      <select id="search-language" name="language">
+        {{#each filters.languages}}<option value="{{value}}"{{#if selected}} selected{{/if}}>{{value}}</option>{{/each}}
+      </select>
+    </label>
+    <label for="search-safesearch">Safe search
+      <select id="search-safesearch" name="safesearch">
+        {{#each filters.safesearch}}<option value="{{value}}"{{#if selected}} selected{{/if}}>{{label}}</option>{{/each}}
+      </select>
+    </label>
+    <label for="search-time_range">Time range
+      <select id="search-time_range" name="time_range">
+        {{#each filters.time_ranges}}<option value="{{value}}"{{#if selected}} selected{{/if}}>{{label}}</option>{{/each}}
+      </select>
+    </label>
+    <button type="submit">Search</button>
+  </div>
+  <small>Provider support varies. Time filters skip engines without time-range support.</small>
+</details>
+{{/if}}

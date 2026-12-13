@@ -30,8 +30,9 @@ export function unwrapPayload(obj) {
   const empty = { results: [], engines: [], hasMore: false };
   if (!obj || typeof obj !== "object") return empty;
 
-  const payload = obj.General || obj.Tech || obj.Programming || obj.Images;
-  if (!payload) {
+  const values = Object.values(obj);
+  const payload = values.length === 1 ? values[0] : null;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     console.warn("Unknown response variant:", obj);
     return empty;
   }
@@ -41,6 +42,14 @@ export function unwrapPayload(obj) {
     engines: payload.engines || [],
     hasMore: !!payload.hasMore,
   };
+}
+
+export function copySearchFilters(search, target) {
+  const source = new URLSearchParams(search);
+  for (const key of ["language", "safesearch", "time_range"]) {
+    if (source.has(key)) target.set(key, source.get(key));
+  }
+  return target;
 }
 
 // `search` is a `location.search`-shaped string (e.g. "?q=rust&t=general"),

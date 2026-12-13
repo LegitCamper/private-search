@@ -1181,7 +1181,7 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
 
 pub struct MergedCache<R: CacheableRow> {
     pool: SqlitePool,
-    namespace: &'static str,
+    namespace: String,
     ranker: Arc<dyn Ranker<R>>,
     /// See [`Self::with_first_window_hold`].
     first_window_hold: Option<Duration>,
@@ -1194,10 +1194,10 @@ pub struct MergedCache<R: CacheableRow> {
 }
 
 impl<R: CacheableRow> MergedCache<R> {
-    pub fn new(pool: SqlitePool, namespace: &'static str, ranker: Arc<dyn Ranker<R>>) -> Self {
+    pub fn new(pool: SqlitePool, namespace: impl Into<String>, ranker: Arc<dyn Ranker<R>>) -> Self {
         Self {
             pool,
-            namespace,
+            namespace: namespace.into(),
             ranker,
             first_window_hold: None,
             builds: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -1343,7 +1343,7 @@ impl<R: CacheableRow> MergedCache<R> {
         let now = chrono::Utc::now().naive_utc();
 
         let mut tx = self.pool.begin().await?;
-        let namespace_id = db::get_or_create_namespace(&mut tx, self.namespace).await?;
+        let namespace_id = db::get_or_create_namespace(&mut tx, &self.namespace).await?;
         let query_id = db::get_or_create_query(&mut tx, query, namespace_id, now).await?;
         tx.commit().await?;
 

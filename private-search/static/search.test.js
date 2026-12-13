@@ -7,7 +7,7 @@ import * as core from "./search-core.js";
 const source = readFileSync(new URL("./search.js", import.meta.url), "utf8")
   .replace(/^import\s*\{[\s\S]*?\}\s*from\s*"\.\/search-core.js";/, "");
 
-function harness(fetch) {
+function harness(fetch, search = "?q=testing", categories = []) {
   const timers = new Map();
   const elements = new Map();
   const listeners = new Map();
@@ -28,18 +28,18 @@ function harness(fetch) {
     ...core, fetch, URLSearchParams, TextDecoder, AbortController,
     Date: class extends Date { static now() { return now; } },
     console: { warn() {} },
-    location: { search: "?q=testing", href: "https://example.com/search?q=testing" },
-    window: { innerHeight: 800 },
+    location: { search, href: `https://example.com/search${search}` },
+    window: { innerHeight: 800, location: { search } },
     document: {
       getElementById: lookup, querySelector: lookup,
-      querySelectorAll: () => [], createElement: element,
+      querySelectorAll: () => categories, createElement: element,
     },
     addEventListener(name, callback) { listeners.set(name, callback); }, setInterval() {},
     setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(timer) { timers.delete(timer); },
     IntersectionObserver: class { observe() {} disconnect() {} },
   });
-  vm.runInContext(`${source}\n globalThis.app = { startPolling, loadNextPage, renderImageResult,
+  vm.runInContext(`${source}\n globalThis.app = { startPolling, loadNextPage, renderImageResult, setActiveTab, pageSize,
     state: () => ({ batchLoading, polling, hasMoreResults, consecutiveFailures, retryAt,
       currentPageStart, currentPageOrderToken, lastEventId: currentPageReducer?.lastEventId, seen: seenUrls.size }) };`, context);
   return {
@@ -56,6 +56,25 @@ function harness(fetch) {
     },
   };
 }
+
+test("configured image tabs and filters reach paginated requests", async () => {
+  const category = { dataset: { tab: "photos", kind: "images" }, classList: { add() {}, remove() {} }, setAttribute() {} };
+  const urls = [];
+  const page = harness(async url => {
+    urls.push(url);
+    return { ok: false, status: 400, headers: new Headers(), json: async () => ({ error: "stop" }) };
+  }, "?q=testing&t=photos&language=de&safesearch=2&time_range=week&order=unrelated", [category]);
+  page.app.setActiveTab();
+  assert.equal(page.app.pageSize(), 25);
+  assert.equal(category.href, "/search?q=testing&t=photos&language=de&safesearch=2&time_range=week");
+  await page.app.startPolling("testing");
+  const params = new URL(urls[0], "https://example.com").searchParams;
+  assert.equal(params.get("tab"), "photos");
+  assert.equal(params.get("language"), "de");
+  assert.equal(params.get("safesearch"), "2");
+  assert.equal(params.get("time_range"), "week");
+  assert.equal(params.has("order"), false);
+});
 
 function response(frames, onCancel = () => {}) {
   return {

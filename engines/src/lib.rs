@@ -30,6 +30,9 @@ use search_cache::{
     CacheEvent, CacheSubscription, CacheableRow, EngineOutcome, EngineSource, MergedCache,
     MergedRowResult, OrderKind, Ranker, SequencedCacheEvent,
 };
+pub use search_engines::search_config::{
+    Category, SearchKind, SearchOptions, SearchSettings, TIME_RANGES,
+};
 pub use search_engines::searxng::initialize as initialize_backend;
 use search_engines::searxng::{self, Searxng};
 use search_engines::{
@@ -42,10 +45,10 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     fmt,
-    sync::{Arc, Mutex as StdMutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{Mutex, mpsc};
 
 const ENGINE_TIMEOUT: u64 = 8; // seconds
 const DEFAULT_SEARCH_COUNT: usize = 10;
@@ -978,20 +981,101 @@ pub enum SearchProfile {
     General,
     Tech,
     Programming,
+    Images,
+    Configured(&'static Category, SearchOptions),
 }
 
 impl SearchProfile {
+    pub fn resolve(
+        tab: &str,
+        language: Option<&str>,
+        safesearch: Option<&str>,
+        time_range: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        if let Some(config) = searxng::config() {
+            let category = config
+                .settings
+                .category
+                .iter()
+                .find(|category| category.id.eq_ignore_ascii_case(tab))
+                .ok_or("unknown tab requested")?;
+            return Ok(Self::Configured(
+                category,
+                config
+                    .settings
+                    .search
+                    .options(language, safesearch, time_range)?,
+            ));
+        }
+        let profile = match tab.to_ascii_lowercase().as_str() {
+            "general" => Self::General,
+            "tech" => Self::Tech,
+            "programming" => Self::Programming,
+            "images" => Self::Images,
+            _ => return Err("unknown tab requested"),
+        };
+        if language.is_some() || safesearch.is_some() || time_range.is_some() {
+            return Err("search filters require the SearXNG backend");
+        }
+        Ok(profile)
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Tech => "tech",
+            Self::Programming => "programming",
+            Self::Images => "images",
+            Self::Configured(category, _) => &category.id,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Tech => "Tech",
+            Self::Programming => "Programming",
+            Self::Images => "Images",
+            Self::Configured(category, _) => &category.label,
+        }
+    }
+
+    pub fn kind(self) -> SearchKind {
+        match self {
+            Self::Images => SearchKind::Images,
+            Self::Configured(category, _) => category.kind,
+            _ => SearchKind::Text,
+        }
+    }
+
+    fn configured(self) -> Option<(&'static Category, SearchOptions)> {
+        if let Self::Configured(category, options) = self {
+            return Some((category, options));
+        }
+        let settings = &searxng::config()?.settings;
+        let category = settings
+            .category
+            .iter()
+            .find(|category| category.id == self.id())?;
+        Some((
+            category,
+            SearchOptions {
+                language: &settings.search.language,
+                safesearch: settings.search.safe_search,
+                time_range: &settings.search.time_range,
+            },
+        ))
+    }
+
     /// Fixed per-profile fanout. Deliberately narrow: fewer engines per
     /// category means less traffic per engine and so fewer bot-wall bans.
     pub fn engines(self) -> Vec<SearchEngines> {
         if let Some(config) = searxng::config() {
-            let profile = match self {
-                Self::General => "general",
-                Self::Tech => "tech",
-                Self::Programming => "programming",
+            let Some((category, options)) = self.configured() else {
+                return Vec::new();
             };
             return config
-                .engines(profile)
+                .engines(category, options)
                 .into_iter()
                 .map(SearchEngines::Searxng)
                 .collect();
@@ -1009,6 +1093,7 @@ impl SearchProfile {
                 SearchEngines::CratesIo,
                 SearchEngines::GoPkg,
             ],
+            Self::Images | Self::Configured(..) => Vec::new(),
         }
     }
 
@@ -1017,20 +1102,84 @@ impl SearchProfile {
     /// so one shared namespace would serve Tech's rows for a General query.
     /// The legacy `text` namespace is intentionally abandoned — its stored
     /// order was built with the old routing and unconditional boosts.
-    fn namespace(self) -> &'static str {
-        searxng::cache_namespace(match self {
+    fn namespace(self) -> String {
+        if let Some(config) = searxng::config()
+            && let Some((category, options)) = self.configured()
+        {
+            return config.cache_namespace(category, options);
+        }
+        match self {
             Self::General => "text-general",
             Self::Tech => "text-tech",
             Self::Programming => "text-programming",
-        })
+            Self::Images => "image",
+            Self::Configured(..) => "unavailable",
+        }
+        .to_owned()
     }
 
     /// GitHub/registry domains only deserve a boost when that's what the
     /// user asked for. Applying it to General is the single biggest reason
     /// non-technical queries returned developer junk at the top.
     fn programmer_boost(self) -> bool {
-        matches!(self, Self::Programming)
+        self.configured()
+            .map_or(matches!(self, Self::Programming), |(category, _)| {
+                category.programmer_boost
+            })
     }
+}
+
+#[derive(Serialize)]
+pub struct CategoryInfo {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub kind: SearchKind,
+    pub engines: Vec<&'static str>,
+}
+
+pub fn categories() -> Vec<CategoryInfo> {
+    if let Some(config) = searxng::config() {
+        return config
+            .settings
+            .category
+            .iter()
+            .map(|category| CategoryInfo {
+                id: &category.id,
+                label: &category.label,
+                kind: category.kind,
+                engines: category.engines.iter().map(String::as_str).collect(),
+            })
+            .collect();
+    }
+    [
+        SearchProfile::General,
+        SearchProfile::Tech,
+        SearchProfile::Programming,
+        SearchProfile::Images,
+    ]
+    .into_iter()
+    .map(|profile| CategoryInfo {
+        id: profile.id(),
+        label: profile.label(),
+        kind: profile.kind(),
+        engines: if profile.kind() == SearchKind::Images {
+            ImageEngines::all()
+                .into_iter()
+                .map(ImageEngines::name)
+                .collect()
+        } else {
+            profile
+                .engines()
+                .into_iter()
+                .map(SearchEngines::name)
+                .collect()
+        },
+    })
+    .collect()
+}
+
+pub fn search_settings() -> Option<&'static SearchSettings> {
+    searxng::config().map(|config| &config.settings.search)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1043,9 +1192,16 @@ pub enum ImageEngines {
 impl ImageEngines {
     /// Every known image-search engine; the default set for [`ImageSearchBuilder`].
     pub fn all() -> Vec<Self> {
+        Self::for_profile(SearchProfile::Images)
+    }
+
+    fn for_profile(profile: SearchProfile) -> Vec<Self> {
         if let Some(config) = searxng::config() {
+            let Some((category, options)) = profile.configured() else {
+                return Vec::new();
+            };
             return config
-                .engines("images")
+                .engines(category, options)
                 .into_iter()
                 .map(Self::Searxng)
                 .collect();
@@ -1070,47 +1226,51 @@ impl ImageEngines {
     }
 }
 
-static GENERAL_CACHE: OnceCell<MergedCache<CachedResult>> = OnceCell::const_new();
-static TECH_CACHE: OnceCell<MergedCache<CachedResult>> = OnceCell::const_new();
-static PROGRAMMING_CACHE: OnceCell<MergedCache<CachedResult>> = OnceCell::const_new();
+// ponytail: at most 16 categories * 32 languages * 3 safety levels * 5 ranges; add eviction if these caps grow.
+static TEXT_CACHES: LazyLock<Mutex<HashMap<String, Arc<MergedCache<CachedResult>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static IMAGE_CACHES: LazyLock<Mutex<HashMap<String, Arc<MergedCache<CachedImage>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-async fn text_cache(profile: SearchProfile) -> &'static MergedCache<CachedResult> {
-    let cell = match profile {
-        SearchProfile::General => &GENERAL_CACHE,
-        SearchProfile::Tech => &TECH_CACHE,
-        SearchProfile::Programming => &PROGRAMMING_CACHE,
-    };
-    cell.get_or_init(|| async {
-        let pool = search_cache::shared_pool().await.clone();
-        MergedCache::new(
-            pool,
-            profile.namespace(),
-            Arc::new(DomainWordRanker {
-                programmer_boost: profile.programmer_boost(),
-            }),
-        )
-        // One bounded server-side hold replaces the browser's unreliable
-        // 1.2s buffer. All usable engines in the selected profile are in the
-        // first round, so they are the first-window primaries; cooling engines
-        // never enter `sources` and therefore cannot hold this open.
-        .with_first_window_hold(Duration::from_millis(2_500))
-    })
-    .await
-}
-
-static IMAGE_CACHE: OnceCell<MergedCache<CachedImage>> = OnceCell::const_new();
-
-async fn image_cache() -> &'static MergedCache<CachedImage> {
-    IMAGE_CACHE
-        .get_or_init(|| async {
-            let pool = search_cache::shared_pool().await.clone();
-            MergedCache::new(
-                pool,
-                searxng::cache_namespace("image"),
-                Arc::new(ProviderOrderRanker),
+async fn text_cache(profile: SearchProfile) -> Arc<MergedCache<CachedResult>> {
+    let pool = search_cache::shared_pool().await.clone();
+    let namespace = profile.namespace();
+    let mut caches = TEXT_CACHES.lock().await;
+    caches
+        .entry(namespace.clone())
+        .or_insert_with(|| {
+            Arc::new(
+                MergedCache::new(
+                    pool,
+                    namespace,
+                    Arc::new(DomainWordRanker {
+                        programmer_boost: profile.programmer_boost(),
+                    }),
+                )
+                // One bounded server-side hold replaces the browser's unreliable
+                // 1.2s buffer. All usable engines in the selected profile are in the
+                // first round, so they are the first-window primaries; cooling engines
+                // never enter `sources` and therefore cannot hold this open.
+                .with_first_window_hold(Duration::from_millis(2_500)),
             )
         })
-        .await
+        .clone()
+}
+
+async fn image_cache(profile: SearchProfile) -> Arc<MergedCache<CachedImage>> {
+    let pool = search_cache::shared_pool().await.clone();
+    let namespace = profile.namespace();
+    let mut caches = IMAGE_CACHES.lock().await;
+    caches
+        .entry(namespace.clone())
+        .or_insert_with(|| {
+            Arc::new(MergedCache::new(
+                pool,
+                namespace,
+                Arc::new(ProviderOrderRanker),
+            ))
+        })
+        .clone()
 }
 
 /// True only when there is nothing usable to return: every requested engine
@@ -1728,6 +1888,7 @@ fn to_image_result(_query: &str, row: MergedRowResult<CachedImage>) -> ImageResu
 /// Defaults: every image engine, 50 results from 0, and an 8s timeout (configurable with `ENGINE_TIMEOUT_SECS`).
 pub struct ImageSearchBuilder {
     query: String,
+    profile: SearchProfile,
     engines: Vec<ImageEngines>,
     start: usize,
     count: usize,
@@ -1740,6 +1901,7 @@ impl ImageSearchBuilder {
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
+            profile: SearchProfile::Images,
             engines: Vec::new(),
             start: 0,
             count: DEFAULT_IMAGE_COUNT,
@@ -1747,6 +1909,11 @@ impl ImageSearchBuilder {
             order_token: None,
             after_sequence: None,
         }
+    }
+
+    pub fn profile(mut self, profile: SearchProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// Adds an engine to query. May be called more than once; duplicates are
@@ -1803,7 +1970,7 @@ impl ImageSearchBuilder {
     /// Runs the search, extending the merged cache as needed.
     pub async fn search(self) -> Result<SearchResponse<ImageResult>, FetchError> {
         let engines = if self.engines.is_empty() {
-            ImageEngines::all()
+            ImageEngines::for_profile(self.profile)
         } else {
             self.engines
         };
@@ -1817,7 +1984,7 @@ impl ImageSearchBuilder {
         let sources: Vec<Arc<dyn EngineSource<CachedImage>>> =
             usable.iter().map(|e| e.source()).collect();
 
-        let extend = image_cache()
+        let extend = image_cache(self.profile)
             .await
             .get_or_extend(&self.query, &sources, self.start, self.count, self.timeout)
             .await?;
@@ -1860,7 +2027,7 @@ impl ImageSearchBuilder {
     /// [`SearchBuilder::stream`] for the shared design notes.
     pub async fn stream(self) -> Result<SearchStream<ImageResult>, FetchError> {
         let engines = if self.engines.is_empty() {
-            ImageEngines::all()
+            ImageEngines::for_profile(self.profile)
         } else {
             self.engines
         };
@@ -1870,7 +2037,7 @@ impl ImageSearchBuilder {
             usable.iter().map(|e| e.source()).collect();
         let cooling_reports = cooling_reports(&cooling, ImageEngines::name);
 
-        let subscription = image_cache()
+        let subscription = image_cache(self.profile)
             .await
             .subscribe_or_extend(
                 &self.query,

@@ -16,9 +16,12 @@ use rocket::{
 use rocket_dyn_templates::{Template, context};
 
 use private_search_engines::{
-    FetchError, ImageResult, ImageSearchBuilder, SearchBuilder, SearchProfile, SearchResponse,
-    SearchResult, SearchStream, SequencedStreamEvent, StreamEvent, init_db,
+    FetchError, ImageResult, ImageSearchBuilder, SearchBuilder, SearchKind, SearchProfile,
+    SearchResponse, SearchResult, SearchStream, SequencedStreamEvent, StreamEvent, TIME_RANGES,
+    categories, init_db, search_settings,
 };
+use rocket::serde::json::{Value, json};
+use std::collections::BTreeMap;
 
 mod rate_limit;
 mod thumbnail;
@@ -97,6 +100,7 @@ fn build_rocket() -> Rocket<Build> {
                 query,
                 query_stream,
                 health,
+                configuration,
                 thumbnail::thumbnail
             ],
         )
@@ -216,13 +220,13 @@ impl Fairing for CacheFairing {
                     "public, max-age=86400"
                 },
             ));
-        } else if path.starts_with("/query/stream") {
+        } else if path.starts_with("/query") {
             // Every frame is either freshly-fetched or a live cache replay
             // keyed by an opaque order token/cursor the client already holds
             // -- an intermediary caching (or replaying) an SSE body would be
             // actively wrong, not just wasteful.
             res.set_header(rocket::http::Header::new("Cache-Control", "no-store"));
-        } else if path.starts_with("/search") || path == "/" {
+        } else if path.starts_with("/search") || path == "/" || path == "/config" {
             // The pages themselves must revalidate. They carry the `?v=`
             // markers that bust every other asset, so caching them for a day
             // pins a returning visitor to a day-old page — including its old
@@ -240,6 +244,8 @@ fn index() -> Template {
         context! {
             title: "Homepage",
             version: VERSION,
+            categories: category_context(""),
+            filters: filter_context(),
             source_archive_url: std::env::var("SOURCE_ARCHIVE_URL").ok(),
         },
     )
@@ -257,6 +263,28 @@ fn empty_search() -> Redirect {
 #[get("/health")]
 fn health() -> Status {
     Status::Ok
+}
+
+#[get("/config")]
+fn configuration() -> Json<Value> {
+    Json(
+        json!({ "categories": categories(), "search": search_settings(), "time_ranges": TIME_RANGES }),
+    )
+}
+
+fn category_context(query: &str) -> Vec<Value> {
+    categories().into_iter().map(|category| json!({
+        "id": category.id, "label": category.label, "kind": category.kind,
+        "default": category.id == "general", "href": uri!(search(t = Some(category.id), q = query)).to_string(),
+    })).collect()
+}
+
+fn filter_context() -> Option<Value> {
+    search_settings().map(|settings| json!({
+        "languages": settings.languages.iter().map(|language| json!({"value": language, "selected": language == &settings.language})).collect::<Vec<_>>(),
+        "safesearch": ([(0, "Off"), (1, "Moderate"), (2, "Strict")].map(|(value, label)| json!({"value": value, "label": label, "selected": value == settings.safe_search}))),
+        "time_ranges": TIME_RANGES.map(|value| json!({"value": value, "label": if value.is_empty() { "Any time" } else { value }, "selected": value == settings.time_range})),
+    }))
 }
 
 #[allow(unused_variables)]
@@ -278,17 +306,44 @@ fn search(t: Option<String>, q: &str) -> Result<Template, Box<Redirect>> {
         context! {
             title: "Search",
             version: VERSION,
+            categories: category_context(q),
+            filters: filter_context(),
         },
     ))
 }
 
 #[derive(Serialize, Debug)]
-#[serde(crate = "rocket::serde")]
+#[serde(crate = "rocket::serde", untagged)]
 pub enum QueryResults {
-    General(SearchResponse<SearchResult>),
-    Tech(SearchResponse<SearchResult>),
-    Programming(SearchResponse<SearchResult>),
+    Text(SearchResponse<SearchResult>),
     Images(SearchResponse<ImageResult>),
+}
+
+#[derive(FromForm, Default)]
+struct SearchFilters {
+    language: Option<String>,
+    safesearch: Option<String>,
+    time_range: Option<String>,
+}
+
+fn request_profile(
+    tab: &str,
+    query: &str,
+    filters: &SearchFilters,
+) -> Result<SearchProfile, (Status, Json<ApiErrorBody>)> {
+    if query.trim().is_empty() || query.len() > 8192 {
+        return Err(api_error(
+            Status::BadRequest,
+            "query must contain 1..8192 UTF-8 bytes",
+        ));
+    }
+    SearchProfile::resolve(
+        tab,
+        filters.language.as_deref(),
+        filters.safesearch.as_deref(),
+        filters.time_range.as_deref(),
+    )
+    .map_err(|error| api_error(Status::BadRequest, error))
 }
 
 /// Everything `/query` returns on failure is JSON too — no bare-string
@@ -350,14 +405,15 @@ fn map_fetch_error(e: FetchError, tab: &str, _query: &str) -> (Status, Json<ApiE
     api_error(status, message)
 }
 
-#[get("/query?<tab>&<query>&<start>&<count>")]
+#[get("/query?<tab>&<query>&<start>&<count>&<filters..>")]
 async fn query(
     _limit: RateLimited,
     tab: &str,
     query: &str,
     start: usize,
     count: usize,
-) -> Result<Json<QueryResults>, (Status, Json<ApiErrorBody>)> {
+    filters: SearchFilters,
+) -> Result<Json<BTreeMap<&'static str, QueryResults>>, (Status, Json<ApiErrorBody>)> {
     if count == 0 || count > MAX_COUNT {
         return Err(api_error(
             Status::BadRequest,
@@ -371,48 +427,33 @@ async fn query(
         ));
     }
 
-    let results = match tab {
-        "General" | "general" => SearchBuilder::new(query)
-            .profile(SearchProfile::General)
+    let profile = request_profile(tab, query, &filters)?;
+    let results = match profile.kind() {
+        SearchKind::Text => SearchBuilder::new(query)
+            .profile(profile)
             .start(start)
             .count(count)
             .search()
             .await
-            .map(QueryResults::General),
-        "Tech" | "tech" => SearchBuilder::new(query)
-            .profile(SearchProfile::Tech)
-            .start(start)
-            .count(count)
-            .search()
-            .await
-            .map(QueryResults::Tech),
-        "Programming" | "programming" => SearchBuilder::new(query)
-            .profile(SearchProfile::Programming)
-            .start(start)
-            .count(count)
-            .search()
-            .await
-            .map(QueryResults::Programming),
-        "Images" | "images" => ImageSearchBuilder::new(query)
+            .map(QueryResults::Text),
+        SearchKind::Images => ImageSearchBuilder::new(query)
+            .profile(profile)
             .start(start)
             .count(count)
             .search()
             .await
             .map(QueryResults::Images),
-        _ => return Err(api_error(Status::BadRequest, "unknown tab requested")),
     }
     .map_err(|e| map_fetch_error(e, tab, query))?;
 
     log::debug!("query ok: tab={tab} results={}", results_len(&results));
 
-    Ok(Json(results))
+    Ok(Json(BTreeMap::from([(profile.label(), results)])))
 }
 
 fn results_len(results: &QueryResults) -> usize {
     match results {
-        QueryResults::General(r) | QueryResults::Tech(r) | QueryResults::Programming(r) => {
-            r.results.len()
-        }
+        QueryResults::Text(r) => r.results.len(),
         QueryResults::Images(r) => r.results.len(),
     }
 }
@@ -486,7 +527,8 @@ where
     EventStream::from(boxed).heartbeat(Duration::from_secs(30))
 }
 
-#[get("/query/stream?<tab>&<query>&<start>&<count>&<order>&<after>")]
+#[get("/query/stream?<tab>&<query>&<start>&<count>&<order>&<after>&<filters..>")]
+#[allow(clippy::too_many_arguments)]
 async fn query_stream(
     _limit: RateLimited,
     tab: &str,
@@ -495,6 +537,7 @@ async fn query_stream(
     count: usize,
     order: Option<i64>,
     after: Option<u64>,
+    filters: SearchFilters,
 ) -> Result<EventStream<Pin<Box<dyn Stream<Item = Event> + Send>>>, (Status, Json<ApiErrorBody>)> {
     if after.is_some_and(|sequence| sequence > 9_007_199_253_000_000) {
         return Err(api_error(Status::BadRequest, "invalid resume sequence"));
@@ -512,10 +555,11 @@ async fn query_stream(
         ));
     }
 
-    match tab {
-        "General" | "general" => {
+    let profile = request_profile(tab, query, &filters)?;
+    match profile.kind() {
+        SearchKind::Text => {
             let stream = SearchBuilder::new(query)
-                .profile(SearchProfile::General)
+                .profile(profile)
                 .start(start)
                 .count(count)
                 .order_token(order)
@@ -525,32 +569,9 @@ async fn query_stream(
                 .map_err(|e| map_fetch_error(e, tab, query))?;
             Ok(event_stream_from(stream))
         }
-        "Tech" | "tech" => {
-            let stream = SearchBuilder::new(query)
-                .profile(SearchProfile::Tech)
-                .start(start)
-                .count(count)
-                .order_token(order)
-                .after_sequence(after)
-                .stream()
-                .await
-                .map_err(|e| map_fetch_error(e, tab, query))?;
-            Ok(event_stream_from(stream))
-        }
-        "Programming" | "programming" => {
-            let stream = SearchBuilder::new(query)
-                .profile(SearchProfile::Programming)
-                .start(start)
-                .count(count)
-                .order_token(order)
-                .after_sequence(after)
-                .stream()
-                .await
-                .map_err(|e| map_fetch_error(e, tab, query))?;
-            Ok(event_stream_from(stream))
-        }
-        "Images" | "images" => {
+        SearchKind::Images => {
             let stream = ImageSearchBuilder::new(query)
+                .profile(profile)
                 .start(start)
                 .count(count)
                 .order_token(order)
@@ -560,7 +581,6 @@ async fn query_stream(
                 .map_err(|e| map_fetch_error(e, tab, query))?;
             Ok(event_stream_from(stream))
         }
-        _ => Err(api_error(Status::BadRequest, "unknown tab requested")),
     }
 }
 
@@ -580,6 +600,51 @@ mod test {
         let client = client().await;
         let res = client.get("/health").dispatch().await;
         assert_eq!(res.status(), Status::Ok);
+    }
+
+    #[rocket::async_test]
+    async fn config_lists_programming_and_legacy_backend_limitations() {
+        let client = client().await;
+        let response = client.get("/config").dispatch().await;
+        assert_eq!(response.status(), Status::Ok);
+        assert_eq!(
+            response.headers().get_one("Cache-Control"),
+            Some("no-cache")
+        );
+        let config: Value = response.into_json().await.unwrap();
+        assert!(
+            config["categories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|category| category["id"] == "programming")
+        );
+        assert!(config["search"].is_null());
+    }
+
+    #[rocket::async_test]
+    async fn query_and_stream_reject_blank_queries_and_unsupported_filters() {
+        let client = client().await;
+        for endpoint in ["/query", "/query/stream"] {
+            for tail in [
+                "query=%20",
+                "query=rust&language=auto",
+                "query=rust&safesearch=3",
+                "query=rust&time_range=today",
+            ] {
+                let response = client
+                    .get(format!("{endpoint}?tab=programming&start=0&count=5&{tail}"))
+                    .dispatch()
+                    .await;
+                assert_eq!(response.status(), Status::BadRequest);
+                assert_eq!(
+                    response.headers().get_one("Cache-Control"),
+                    Some("no-store")
+                );
+                let error: ApiErrorBody = response.into_json().await.unwrap();
+                assert!(!error.error.is_empty());
+            }
+        }
     }
 
     #[rocket::async_test]

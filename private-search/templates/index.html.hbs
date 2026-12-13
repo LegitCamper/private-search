@@ -5,22 +5,16 @@
     <h1 class="homepage-title">Private Search</h1>
 
     <form action="/search" method="get">
-      <input type="text" class="search-input" placeholder="Search for..." name="q" autocomplete="off" autofocus>
+      <input type="text" class="search-input" placeholder="Search for..." name="q" autocomplete="off" autofocus aria-label="Search query" required>
       <fieldset class="homepage-categories">
         <legend>Search category</legend>
 
-        <input class="category-radio" type="radio" id="category-general" name="t" value="general" checked>
-        <label class="category" for="category-general">General</label>
-
-        <input class="category-radio" type="radio" id="category-tech" name="t" value="tech">
-        <label class="category" for="category-tech">Tech</label>
-
-        <input class="category-radio" type="radio" id="category-programming" name="t" value="programming">
-        <label class="category" for="category-programming">Programming</label>
-
-        <input class="category-radio" type="radio" id="category-images" name="t" value="images">
-        <label class="category" for="category-images">Images</label>
+        {{#each categories}}
+        <input class="category-radio" type="radio" id="category-{{id}}" name="t" value="{{id}}"{{#if default}} checked{{/if}}>
+        <label class="category" for="category-{{id}}">{{label}}</label>
+        {{/each}}
       </fieldset>
+      {{> filters}}
     </form>
   </div>
 </div>

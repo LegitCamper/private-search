@@ -40,6 +40,7 @@ def fetch(url, values=None, token=None):
 
 def main():
     requests = []
+    cookies = []
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -55,6 +56,7 @@ def main():
             params = urllib.parse.parse_qs(parsed.query)
             query = params.get("q", params.get("query", [""]))[0]
             requests.append((parsed.path, params))
+            cookies.append((query, self.headers.get("Cookie", "")))
             if query == "provider-failure" or (query == "partial-failure" and parsed.path == "/github"):
                 self.send_error(503)
                 return
@@ -115,14 +117,26 @@ def main():
             ],
         }
         (work / "settings.yml").write_text(json.dumps(settings))
-        (work / "profiles.json").write_text(json.dumps({"general": ["brave", "github", "duckduckgo", "wiby"], "tech": ["github", "hackernews", "lobste.rs", "crates.io"], "programming": ["brave"], "images": ["brave.images", "wikicommons.images"]}))
+        profiles = {
+            "general": ["brave", "github", "duckduckgo", "wiby"],
+            "tech": ["github", "hackernews", "lobste.rs", "crates.io"],
+            "programming": ["brave"], "images": ["brave.images", "wikicommons.images"],
+            "news": ["github"], "science": ["brave"], "books": ["github"],
+            "docs": ["github"], "photos": ["brave.images"],
+        }
+        config = '[search]\nlanguage = "all"\nlanguages = ["all", "en", "de"]\nsafe_search = 1\n'
+        for name, names in profiles.items():
+            label = "Code & docs <test>" if name == "docs" else name.capitalize()
+            kind = "images" if name in ("images", "photos") else "text"
+            config += f'\n[[category]]\nid = {json.dumps(name)}\nlabel = {json.dumps(label)}\nkind = {json.dumps(kind)}\nengines = {json.dumps(names)}\n'
+        (work / "search.toml").write_text(config)
         with socket.socket() as port:
             port.bind(("127.0.0.1", 0))
             frontend_port = port.getsockname()[1]
         token = secrets.token_hex(32)
         environment = dict(os.environ, SEARXNG_TOKEN=token, SEARXNG_WORKERS="2",
             SEARXNG_STATE_DIR=str(work / "state"), SEARXNG_SETTINGS_PATH=str(work / "settings.yml"),
-            SEARXNG_PROFILES=str(work / "profiles.json"), ROCKET_PORT=str(frontend_port),
+            PRIVATE_SEARCH_CONFIG=str(work / "search.toml"), ROCKET_PORT=str(frontend_port),
             ROCKET_ADDRESS="127.0.0.1", ROCKET_LOG_LEVEL="off", CACHE_DB_PATH=str(work / "cache.db"),
             STATIC_DIR=os.environ.get("STATIC_DIR", str(ROOT / "private-search/static")),
             TEMPLATE_DIR=os.environ.get("TEMPLATE_DIR", str(ROOT / "private-search/templates")))
@@ -162,8 +176,27 @@ def main():
             assert fetch(backend + "/search", b"{", token="wrong" * 8)[0] == 401
             assert fetch(backend + "/healthz", token=token)[1]["ready"]
 
-            def search(engine, page=1, query="fixture", kind="text"):
-                return fetch(backend + "/search", {"query": query, "engine": engine, "page": page, "kind": kind}, token)
+            def search(engine, page=1, query="fixture", kind="text", **options):
+                return fetch(backend + "/search", {"query": query, "engine": engine, "page": page, "kind": kind, **options}, token)
+
+            status, metadata = fetch(frontend + "/config")
+            assert status == 200 and [category["id"] for category in metadata["categories"]] == list(profiles)
+            assert metadata["search"]["languages"] == ["all", "en", "de"]
+            for path in ("/", "/search?q=fixture&t=docs"):
+                with OPENER.open(frontend + path) as response:
+                    html = response.read().decode()
+                for label in ("Programming", "News", "Science", "Books", "Code &amp; docs &lt;test&gt;"):
+                    assert label in html, label
+                assert 'name="language"' in html and 'name="safesearch"' in html and 'name="time_range"' in html
+                assert '<option value="1" selected>Moderate</option>' in html
+
+            options = {"language": "en", "safesearch": 2, "time_range": "week"}
+            assert search("brave", query="filtered-cursor", **options)[0] == 200
+            assert search("brave", page=2, query="filtered-cursor", **options)[0] == 200
+            for changed in ({"language": "de"}, {"safesearch": 0}, {"time_range": "month"}):
+                assert search("brave", page=2, query="filtered-cursor", **(options | changed))[0] == 409
+            assert any(params.get("q") == ["filtered-cursor"] and params.get("tf") == ["pw"] for _, params in requests)
+            assert any(query == "filtered-cursor" and "safesearch=strict" in cookie and "ui_lang=en" in cookie for query, cookie in cookies)
 
             translated_status, translated = search("hackernews")
             assert translated_status == 200 and translated["results"], (translated_status, translated)
@@ -210,6 +243,9 @@ def main():
                 ("engine", [None, "unknown", 1, [], {}]),
                 ("page", [None, True, False, 0, -1, 10002, 1.5, "1", [], {}]),
                 ("kind", [None, "html", 1, [], {}]),
+                ("language", [None, "auto", "not-a-language", 1, [], {}]),
+                ("safesearch", [None, True, -1, 3, "1", [], {}]),
+                ("time_range", [None, "today", 1, [], {}]),
             ):
                 for value in invalid:
                     values = dict(valid, **{key: value})
@@ -245,6 +281,29 @@ def main():
             assert [{key: value for key, value in row.items() if key != "cached"} for row in cached_rows] == [{key: value for key, value in row.items() if key != "cached"} for row in fresh_rows]
             assert len(requests) == before, "warm Rust cache contacted provider"
             assert fetch(frontend + "/query?tab=images&query=image-fixture&start=0&count=5")[0] == 200
+
+            filtered_url = frontend + "/query?tab=programming&query=filter-cache&start=0&count=5&language=en&safesearch=2&time_range=week"
+            status, result = fetch(filtered_url)
+            assert status == 200 and result["Programming"]["results"], (status, result)
+            before = len(requests)
+            status, result = fetch(filtered_url)
+            assert status == 200 and all(row["cached"] for row in result["Programming"]["results"])
+            assert len(requests) == before, "identical filters bypassed cache"
+            for old, new in (("language=en", "language=de"), ("safesearch=2", "safesearch=0"), ("time_range=week", "time_range=month"), ("tab=programming", "tab=science")):
+                before = len(requests)
+                status, result = fetch(filtered_url.replace(old, new))
+                assert status == 200 and next(iter(result.values()))["results"], (status, result)
+                assert len(requests) > before, (old, "reused another filter/category cache")
+            assert any(query == "filter-cache" and "ui_lang=de" in cookie for query, cookie in cookies)
+            with OPENER.open(filtered_url.replace("/query?", "/query/stream?")) as response:
+                events = [json.loads(line[5:]) for line in response.read().decode().splitlines() if line.startswith("data:")]
+            order = next(event["orderId"] for event in events if "orderId" in event)
+            stream_url = filtered_url.replace("/query?", "/query/stream?") + f"&order={order}"
+            assert fetch(stream_url.replace("language=en", "language=de"))[0] == 400, "order crossed language boundary"
+            assert fetch(frontend + "/query?tab=docs&query=fixture&start=0&count=2")[1]["Code & docs <test>"]["results"]
+            assert fetch(frontend + "/query?tab=photos&query=fixture&start=0&count=2")[1]["Photos"]["results"]
+            for endpoint, query_string in (("/query", "language=auto"), ("/query/stream", "time_range=today"), ("/query", "safesearch=3")):
+                assert fetch(frontend + endpoint + "?tab=general&query=fixture&start=0&count=2&" + query_string)[0] == 400
             assert search("brave", query="persisted-cursor")[0] == 200
             assert search("duckduckgo", query="persisted-cursor")[0] == 200
             stable_secret = (work / "state/secret").read_bytes()
@@ -319,7 +378,7 @@ def main():
             captured = logs.read()
             assert token not in captured and stable_secret.decode() not in captured
             assert "provider-timeout" not in captured and "malformed-provider" not in captured
-            print("runtime integration: parsers, concurrency, hostile requests, cursor recovery, restart persistence, cache invalidation, upstream failures, crash cleanup and secret-safe logs passed")
+            print("runtime integration: configurable categories, filter forwarding, cache/order/cursor isolation, parsers, concurrency, hostile requests, cursor recovery, restart persistence, cache invalidation, upstream failures, crash cleanup and secret-safe logs passed")
         except BaseException:
             logs.seek(0)
             print(logs.read()[-6000:], file=sys.stderr)

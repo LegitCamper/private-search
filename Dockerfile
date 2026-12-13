@@ -27,10 +27,10 @@ RUN --mount=type=cache,target=/source/target \
     && cp target/native/release/libsearxng_native.so /build/native/searxng_native.so
 RUN PYTHONPATH=/source/vendor/searxng GITHUB_REPOSITORY=searxng/searxng GITHUB_REF_NAME=build \
     python benchmarks/searxng/test_native.py --native-dir /build/native
-RUN python searxng/test_supervisor.py \
+RUN python searxng/test_config.py && python searxng/test_supervisor.py \
     && PRIVATE_SEARCH_BINARY=/build/main PYTHONPATH=/build/native python searxng/test_runtime.py
 RUN tar -czf /build/source.tar.gz Cargo.toml Cargo.lock search-engines cache engines \
-    private-search searxng benchmarks vendor/searxng Dockerfile .dockerignore .github .gitmodules README.md LICENSE \
+    private-search private-search.toml searxng benchmarks vendor/searxng Dockerfile .dockerignore .github .gitmodules README.md LICENSE \
     && python -m pip freeze > /build/python-packages.txt
 
 FROM docker.io/python:3.13.12-slim-bookworm AS runtime
@@ -43,6 +43,7 @@ COPY --from=builder /build/main /app/main
 COPY --from=builder /build/native/searxng_native.so /app/searxng/searxng_native.so
 COPY --from=builder /build/python-packages.txt /app/python-packages.txt
 COPY searxng /app/searxng
+COPY private-search.toml /app/private-search.toml
 COPY vendor/searxng /app/vendor/searxng
 COPY --from=builder /source/vendor/searxng/searx/version_frozen.py /app/vendor/searxng/searx/version_frozen.py
 COPY private-search/static /app/static

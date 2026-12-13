@@ -4,6 +4,7 @@ import {
   escapeHtml,
   safeUrl,
   unwrapPayload,
+  copySearchFilters,
   getQueryParam,
   skeletonsNeeded,
   canLoadNextPage,
@@ -72,8 +73,8 @@ test("unwrapPayload extracts the Images variant", () => {
   assert.deepEqual(result, { results: [], engines: [], hasMore: false });
 });
 
-test("unwrapPayload extracts Tech and Programming variants", () => {
-  for (const variant of ["Tech", "Programming"]) {
+test("unwrapPayload extracts configured category variants", () => {
+  for (const variant of ["Tech", "Programming", "News", "Science", "Books", "Custom code docs"]) {
     const result = unwrapPayload({
       [variant]: { results: [{ url: variant }], engines: [], hasMore: true },
     });
@@ -83,6 +84,13 @@ test("unwrapPayload extracts Tech and Programming variants", () => {
       hasMore: true,
     });
   }
+});
+
+test("filters survive navigation without copying order or query cursors", () => {
+  const params = copySearchFilters("?language=de&safesearch=2&time_range=&order=456&after=9&q=old&t=general",
+    new URLSearchParams({ q: "new", t: "programming" }));
+  assert.deepEqual(Object.fromEntries(params), { q: "new", t: "programming", language: "de", safesearch: "2", time_range: "" });
+  assert.equal(copySearchFilters("", new URLSearchParams()).toString(), "");
 });
 
 test("unwrapPayload defaults missing fields safely", () => {

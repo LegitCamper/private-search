@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, request
 from flask_babel import Babel
+from config import load_config, TIME_RANGES
 
 ROOT = Path(__file__).resolve().parent
 os.environ.setdefault("SEARXNG_SETTINGS_PATH", str(ROOT / "settings.yml"))
@@ -33,18 +34,15 @@ from searx.engines import engines
 from searx.search import Search, initialize
 from searx.search.models import EngineRef, SearchQuery
 from searx.search.processors import PROCESSORS
+from searx.settings_defaults import SXNG_LOCALE_TAGS
 
-PROFILES = json.loads(Path(os.environ.get("SEARXNG_PROFILES", ROOT / "profiles.json")).read_text())
-if set(PROFILES) != {"general", "tech", "programming", "images"}:
-    raise RuntimeError("Profiles must define general, tech, programming and images")
-for names in PROFILES.values():
-    if not isinstance(names, list) or not 1 <= len(names) <= 16:
-        raise RuntimeError("Each profile needs 1..16 engines")
-    if any(not isinstance(name, str) or not name.strip() or len(name) > 128 for name in names):
-        raise RuntimeError("Invalid engine name")
-    if len(set(names)) != len(names):
-        raise RuntimeError("Duplicate engine name in profile")
-SELECTED = {name for names in PROFILES.values() for name in names}
+CONFIG = load_config()
+SEARCH = CONFIG["search"]
+if any(language not in SXNG_LOCALE_TAGS for language in SEARCH["languages"]):
+    raise RuntimeError("Configured language missing from upstream locale tags")
+ALLOWED = {kind: {name for category in CONFIG["category"] if category["kind"] == kind for name in category["engines"]}
+           for kind in ("text", "images")}
+SELECTED = ALLOWED["text"] | ALLOWED["images"]
 ENGINE_SETTINGS = [entry for entry in searx.settings["engines"] if entry["name"] in SELECTED]
 if {entry["name"] for entry in ENGINE_SETTINGS} != SELECTED:
     raise RuntimeError("Configured engine missing from upstream settings")
@@ -53,7 +51,7 @@ for database in (get_cache(), ENGINES_CACHE):
 initialize(ENGINE_SETTINGS, check_network=False, enable_metrics=False)
 if set(engines) != SELECTED:
     raise RuntimeError("Configured engine failed to load")
-for name in PROFILES["images"]:
+for name in ALLOWED["images"]:
     if "images" not in engines[name].categories:
         raise RuntimeError("Image profile requires image engines")
 
@@ -104,6 +102,9 @@ def search():
     if not isinstance(values, dict):
         return jsonify(error="invalid request"), 400
     query, engine, page, kind = (values.get(key) for key in ("query", "engine", "page", "kind"))
+    language = values.get("language", SEARCH["language"])
+    safesearch = values.get("safesearch", SEARCH["safe_search"])
+    time_range = values.get("time_range", SEARCH["time_range"])
     try:
         query_bytes = len(query.encode("utf-8")) if isinstance(query, str) else 0
     except UnicodeEncodeError:
@@ -113,10 +114,12 @@ def search():
         or not isinstance(engine, str) or engine not in SELECTED
         or type(page) is not int or not 1 <= page <= 10001
         or kind not in ("text", "images")
+        or language not in SEARCH["languages"]
+        or type(safesearch) is not int or safesearch not in range(3)
+        or time_range not in TIME_RANGES
     ):
         return jsonify(error="invalid request"), 400
-    allowed = PROFILES["images"] if kind == "images" else sum((PROFILES[key] for key in ("general", "tech", "programming")), [])
-    if engine not in allowed:
+    if engine not in ALLOWED[kind]:
         return jsonify(error="engine category mismatch"), 400
     if engine not in PROCESSORS:
         return jsonify(error="engine unavailable"), 503
@@ -128,11 +131,13 @@ def search():
         return jsonify(error="busy"), 503
     try:
         category = "images" if kind == "images" else module.categories[0]
-        cursor_key = CURSORS.secret_hash(json.dumps([os.environ.get("SEARXNG_CACHE_EPOCH", ""), engine, kind, query, page]))
+        cursor_identity = [os.environ.get("SEARXNG_CACHE_EPOCH", ""), engine, kind, query, language, safesearch, time_range]
+        cursor_key = CURSORS.secret_hash(json.dumps([*cursor_identity, page]))
         engine_data = {} if page == 1 else CURSORS.get(cursor_key)
         if engine_data is None:
             return jsonify(error="pagination expired"), 409
-        search_query = SearchQuery(query, [EngineRef(engine, category)], pageno=page, timeout_limit=6, engine_data=engine_data)
+        search_query = SearchQuery(query, [EngineRef(engine, category)], lang=language, safesearch=safesearch,
+                                   time_range=time_range or None, pageno=page, timeout_limit=6, engine_data=engine_data)
         started = time.perf_counter()
         searcher = Search(search_query)
         searcher.start_time = started
@@ -154,7 +159,7 @@ def search():
             return jsonify(error="unsupported result shape"), 502
         exhausted = not rows or not module.paging or bool(maximum and page >= maximum)
         if not exhausted:
-            next_key = CURSORS.secret_hash(json.dumps([os.environ.get("SEARXNG_CACHE_EPOCH", ""), engine, kind, query, page + 1]))
+            next_key = CURSORS.secret_hash(json.dumps([*cursor_identity, page + 1]))
             if not CURSORS.set(next_key, dict(result.engine_data)):
                 return jsonify(error="cannot save pagination"), 503
         return jsonify(results=rows, exhausted=exhausted)

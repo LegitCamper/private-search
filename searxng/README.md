@@ -68,9 +68,19 @@ installed versions; deploy an image digest when exact artifact identity matters.
 
 ## Choose engines
 
-`profiles.json` maps the four Rust tabs to upstream engine **names** (not Python
-module filenames). Defaults: Brave/DuckDuckGo/Wiby, Hacker News/Lobsters,
-GitHub/crates.io, and Brave images/Wikimedia Commons. Wikipedia is opt-in because
+`private-search.toml` defines ordered categories and their upstream engine
+**names** (not Python module filenames), plus search defaults and allowed languages.
+Defaults:
+
+- General: Brave, DuckDuckGo, Wiby.
+- Tech: Hacker News, Lobsters.
+- Programming: GitHub, crates.io, Stack Overflow; developer-domain ranking enabled.
+- Images: Brave images, Wikimedia Commons.
+- News: Brave news, Bing news, Wikinews.
+- Science: arXiv, Crossref.
+- Books: Open Library.
+
+Wikipedia is opt-in because
 upstream requires an operator contact URL; configure that before enabling it.
 
 Image results use upstream thumbnails when supplied, not full-size publisher
@@ -82,22 +92,55 @@ To change engines without rebuilding Rust, mount your own files:
 
 ```sh
 docker run --rm -p 8080:8080 -v private-search:/data \
-  -v "$PWD/profiles.json:/config/profiles.json:ro" \
+  -v "$PWD/private-search.toml:/config/search.toml:ro" \
   -v "$PWD/settings.yml:/config/settings.yml:ro" \
-  -e SEARXNG_PROFILES=/config/profiles.json \
+  -e PRIVATE_SEARCH_CONFIG=/config/search.toml \
   -e SEARXNG_SETTINGS_PATH=/config/settings.yml \
   ghcr.io/legitcamper/private-search:edge
 ```
 
-Start from the supplied files. Every profile needs 1..16 distinct engine names.
+Start from the supplied files. `SEARXNG_PROFILES`/JSON is retired; migrate to
+`PRIVATE_SEARCH_CONFIG`/TOML. Setting the old variable fails startup instead of
+silently ignoring your engine selection.
+
+Each `[[category]]` requires a unique `id`, unique `label` and 1..16 distinct
+`engines`. IDs use lowercase ASCII letters, digits and hyphens, start with a letter,
+and have at most 32 bytes; labels have at most 64 UTF-8 bytes. Configure at most
+16 categories and keep a `general` text category. `kind` defaults to `"text"`,
+or use `"images"`; `programmer_boost` defaults to `false` and is text-only. Add
+custom categories without source changes, for example:
+
+```toml
+[[category]]
+id = "docs"
+label = "Code docs"
+programmer_boost = true
+engines = ["mdn", "arch linux wiki"]
+```
+
+`[search]` requires `language`, `languages` (1..32 distinct upstream locale tags)
+and `safe_search` (0..2). Optional `time_range` defaults to `""` (any time), or
+use `day`, `week`, `month`, `year`. The default language must be allowed. Use `all`
+for unrestricted language; `auto` is rejected to avoid query-dependent cache
+identity. Upstream checks configured locale tags at startup. Unknown TOML fields,
+duplicate categories/engines and invalid defaults fail startup. Browser/API
+clients may select only configured categories and languages, never arbitrary engines.
+
 Names must exist in upstream settings, must load successfully, and image engines
 must declare the images category. Only selected engines initialize. A disabled
 UI preference does not prevent explicitly selecting an engine here; `inactive`
 engines cannot load. Put engine API keys, proxy configuration and other trusted
 operator overrides in the mounted settings, never in browser requests or image
-build context. Restart after edits. The cache namespace includes profiles,
-settings, upstream revision and secret identity, so old cursors/orders cannot
-cross backend configurations. `SEARXNG_CACHE_EPOCH` can force another namespace.
+build context. Restart after edits. Cache namespaces include the TOML configuration,
+upstream settings, upstream revision, secret identity, category and request filters;
+old cursors/orders cannot cross configurations. Config digests keep namespace keys
+small. `SEARXNG_CACHE_EPOCH` can force another namespace. Identical filters share
+warm results and in-flight builds; filter changes never reuse another variant's order.
+
+Safe-search and language support depend on each upstream engine. A time-range
+filter skips engines which do not support it; a category can consequently return
+no results. The bridge passes these options to upstream `SearchQuery`, not query
+text rewriting. See the root README for `/config`, `/query` and `/query/stream`.
 
 Upstream named-network references must also resolve: for an engine declaring
 `network: brave`, select `brave` or define that network in `outgoing.networks`.
@@ -161,6 +204,7 @@ cp searxng/native/target/release/libsearxng_native.so target/searxng-runtime/sea
 export PYTHONPATH="$PWD/target/searxng-runtime:$PWD/vendor/searxng"
 export SEARXNG_REVISION="$(git -C vendor/searxng rev-parse HEAD)"
 "$PYO3_PYTHON" benchmarks/searxng/test_native.py --native-dir target/searxng-runtime
+"$PYO3_PYTHON" searxng/test_config.py
 "$PYO3_PYTHON" searxng/test_supervisor.py
 "$PYO3_PYTHON" searxng/test_runtime.py
 node --test 'private-search/static/*.test.js'
@@ -169,7 +213,8 @@ PRIVATE_SEARCH_BINARY="$PWD/target/debug/private-search" "$PYO3_PYTHON" searxng/
 
 The integration test needs free loopback port 8888. It creates temporary settings,
 database and local fixture HTTP server. It exercises upstream request generation,
-real response parsing for all nine default engines, two-worker category isolation,
+real response parsing for nine fixture engines, configurable text/image categories,
+filter forwarding and cache/order/cursor isolation across filters, two-worker category isolation,
 native scanner/converter calls, Flask-Babel engine translations, shared DuckDuckGo tokens,
 pagination, expired-cursor recovery, malformed/oversized inputs, upstream timeouts,
 empty/error responses, Rust warm-cache and cursor persistence across restarts,
