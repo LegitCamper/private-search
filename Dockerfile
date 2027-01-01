@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/source/target \
     && cp target/native/release/libsearxng_native.so /build/native/searxng_native.so
 RUN PYTHONPATH=/source/vendor/searxng GITHUB_REPOSITORY=searxng/searxng GITHUB_REF_NAME=build \
     python benchmarks/searxng/test_native.py --native-dir /build/native
-RUN python searxng/test_config.py && python searxng/test_supervisor.py \
+RUN python searxng/test_config.py && python searxng/test_source_update.py && python searxng/test_supervisor.py \
     && PRIVATE_SEARCH_BINARY=/build/main PYTHONPATH=/build/native python searxng/test_runtime.py
 RUN tar -czf /build/source.tar.gz Cargo.toml Cargo.lock search-engines cache engines \
     private-search private-search.toml searxng benchmarks vendor/searxng Dockerfile .dockerignore .github .gitmodules README.md LICENSE \

@@ -1,16 +1,20 @@
 """Supervise loopback engine workers and Rust frontend as one container."""
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+
+from source_update import configure_source
 
 ROOT = Path(__file__).resolve().parent
 
@@ -39,6 +43,24 @@ def main():
     environment = dict(os.environ)
     data = Path(environment.get("SEARXNG_STATE_DIR", "data/searxng")).resolve()
     data.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (data / ".runtime.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Search state directory is already in use") from None
+        # Reclaim staging left by a killed container without touching a live runtime.
+        work = data / "runtime-source"
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(mode=0o700)
+        try:
+            return serve(environment, data, work)
+        finally:
+            shutil.rmtree(work)
+
+
+def serve(environment, data, work):
+    source = configure_source(environment, work)
     secret_path = data / "secret"
     if not environment.get("SEARXNG_SECRET"):
         try:
@@ -65,7 +87,7 @@ def main():
     environment["SEARXNG_URL"] = "http://127.0.0.1:8888"
     environment["GITHUB_REPOSITORY"] = "searxng/searxng"
     environment["GITHUB_REF_NAME"] = environment["SEARXNG_REVISION"]
-    environment["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT.parent / "vendor/searxng"), environment.get("PYTHONPATH", "")])
+    environment["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(source), environment.get("PYTHONPATH", "")])
     workers = int(environment.get("SEARXNG_WORKERS", "2"))
     if not 1 <= workers <= 16:
         raise RuntimeError("SEARXNG_WORKERS must be between 1 and 16")
@@ -118,5 +140,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except Exception as error:
         detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        if isinstance(error, OSError):
+            detail += f" (errno {error.errno})"
         print(f"Search startup failed: {detail}", file=sys.stderr)
         sys.exit(1)

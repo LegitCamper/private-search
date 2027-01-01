@@ -2,15 +2,20 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+from html import unescape
+import io
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -150,6 +155,9 @@ def main():
         def start():
             return subprocess.Popen([sys.executable, str(RUNTIME / "searxng/run.py")], cwd=work, env=environment, stdout=logs, stderr=logs)
 
+        stale = work / "state/runtime-source/stale"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("left by a killed container")
         supervisor = start()
         frontend = f"http://127.0.0.1:{frontend_port}"
         backend = "http://127.0.0.1:8888"
@@ -177,6 +185,10 @@ def main():
 
         try:
             ready()
+            assert not stale.exists(), "startup retained abandoned source staging"
+            duplicate = start()
+            assert duplicate.wait(timeout=5) == 1, "concurrent supervisor reused active state"
+            assert fetch(frontend + "/health")[0] == 200, "duplicate startup disrupted live service"
             assert fetch(backend + "/healthz")[0] == 401
             assert fetch(backend + "/healthz", token="wrong" * 8)[0] == 401
             assert fetch(backend + "/search", b"{", token="wrong" * 8)[0] == 401
@@ -376,6 +388,86 @@ def main():
                 status, result = fetch(endpoint)
                 assert status == 200 and result["Recovery"]["results"], (status, result)
                 assert len(requests) > before, "empty cache prevented recovery"
+
+            update_url = frontend + "/query?tab=news&query=runtime-source&start=0&count=5"
+            status, original_results = fetch(update_url)
+            assert status == 200 and original_results["News"]["results"]
+            original_results = fetch(update_url)[1]
+            assert all(row["cached"] for row in original_results["News"]["results"])
+            original_revision = fetch(backend + "/healthz", token=token)[1]["revision"]
+            assert search("duckduckgo", query="source-cursor")[0] == 200
+            supervisor.send_signal(signal.SIGTERM)
+            assert supervisor.wait(timeout=15) == 0
+            stopped()
+
+            # Change an actual engine parser, keeping the existing Rust/native binaries.
+            candidate = work / "candidate.tar"
+            upstream = RUNTIME / "vendor/searxng"
+            engine = "searx/engines/github.py"
+            original_engine = (upstream / engine).read_text()
+            updated_engine = original_engine.replace("'title': item.get('full_name'),", "'title': 'Runtime update fixture',")
+            assert updated_engine != original_engine
+            def source_filter(member):
+                if set(Path(member.name).parts) & {".git", "__pycache__"} or member.name == "./" + engine:
+                    return None
+                return member
+            with tarfile.open(candidate, "w") as output:
+                output.add(upstream, arcname=".", filter=source_filter)
+                contents = updated_engine.encode()
+                member = tarfile.TarInfo(engine)
+                member.size = len(contents)
+                output.addfile(member, io.BytesIO(contents))
+            digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+            previous_static = environment["STATIC_DIR"]
+            update_static = work / "update-static"
+            shutil.copytree(previous_static, update_static)
+            if not (update_static / "source.tar.gz").exists():
+                with tarfile.open(update_static / "source.tar.gz", "w:gz") as output:
+                    output.add(ROOT / "README.md", arcname="README.md")
+            environment.update(STATIC_DIR=str(update_static), SEARXNG_SOURCE_ARCHIVE=str(candidate), SEARXNG_SOURCE_SHA256=digest)
+            supervisor = start()
+            ready()
+            assert fetch(backend + "/healthz", token=token)[1]["revision"] == "source-" + digest
+            assert search("duckduckgo", page=2, query="source-cursor")[0] == 409, "source update reused old engine cursor"
+            before = len(requests)
+            status, updated = fetch(update_url)
+            assert status == 200 and updated["News"]["results"]
+            assert all(row["title"] == "Runtime update fixture" for row in updated["News"]["results"]), updated
+            assert len(requests) > before, "source update reused stale Rust results"
+            with OPENER.open(frontend + "/static/source.tar.gz?v=" + digest) as response:
+                with tarfile.open(fileobj=io.BytesIO(response.read())) as published:
+                    assert published.extractfile("vendor/searxng/" + engine).read() == contents
+                    assert published.extractfile("README.md").read()
+            with OPENER.open(frontend) as response:
+                assert "/static/source.tar.gz?v=" + digest in unescape(response.read().decode())
+            warm_updated = fetch(update_url)
+            supervisor.send_signal(signal.SIGTERM)
+            assert supervisor.wait(timeout=15) == 0
+            stopped()
+            assert not list((work / "state").glob("runtime-*")), "shutdown leaked source staging directories"
+            supervisor = start()
+            ready()
+            before = len(requests)
+            assert fetch(update_url) == warm_updated, "same source restart discarded warm results"
+            assert len(requests) == before, "same source restart contacted provider"
+            supervisor.send_signal(signal.SIGTERM)
+            assert supervisor.wait(timeout=15) == 0
+            stopped()
+            environment["SEARXNG_SOURCE_SHA256"] = "0" * 64
+            supervisor = start()
+            assert supervisor.wait(timeout=10) == 1, "bad update started services"
+            stopped()
+            del environment["SEARXNG_SOURCE_ARCHIVE"], environment["SEARXNG_SOURCE_SHA256"]
+            environment["STATIC_DIR"] = previous_static
+            supervisor = start()
+            ready()
+            assert fetch(backend + "/healthz", token=token)[1]["revision"] == original_revision
+            before = len(requests)
+            rolled_back = fetch(update_url)
+            assert rolled_back == (200, original_results), ("rollback failed to restore bundled results", original_results, rolled_back)
+            assert len(requests) == before, "rollback discarded original warm results"
+            assert search("github")[1]["results"][0]["title"] != "Runtime update fixture"
+            assert search("duckduckgo", page=2, query="source-cursor")[0] == 200
             supervisor.send_signal(signal.SIGTERM)
             assert supervisor.wait(timeout=15) == 0
             stopped()
@@ -414,7 +506,7 @@ def main():
             captured = logs.read()
             assert token not in captured and stable_secret.decode() not in captured
             assert "provider-timeout" not in captured and "malformed-provider" not in captured
-            print("runtime integration: configurable categories, filter forwarding, cache/order/cursor isolation, parsers, concurrency, hostile requests, cursor recovery, restart persistence, cache invalidation, upstream failures, crash cleanup and secret-safe logs passed")
+            print("runtime integration: configurable categories, filter forwarding, cache/order/cursor isolation, parsers, concurrency, hostile requests, cursor recovery, restart persistence, cache invalidation, upstream failures, source updates/rollback/publication, crash cleanup and secret-safe logs passed")
         except BaseException:
             logs.seek(0)
             print(logs.read()[-6000:], file=sys.stderr)

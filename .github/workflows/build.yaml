@@ -80,6 +80,7 @@ jobs:
           GITHUB_REPOSITORY=searxng/searxng GITHUB_REF_NAME="$SEARXNG_REVISION" \
             python benchmarks/searxng/test_native.py --native-dir target/native-module
           python searxng/test_config.py
+          python searxng/test_source_update.py
           python searxng/test_supervisor.py
           python searxng/test_runtime.py
       - uses: actions/setup-node@v4
@@ -119,6 +120,9 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Test final non-root image
         run: |
+          docker run --rm --entrypoint python \
+            --env SEARXNG_RUNTIME_ROOT=/app \
+            --volume "$PWD:/workspace:ro" private-search:tested /workspace/searxng/test_source_update.py
           docker run --rm --entrypoint python \
             --env SEARXNG_RUNTIME_ROOT=/app \
             --volume "$PWD:/workspace:ro" private-search:tested /workspace/searxng/test_supervisor.py

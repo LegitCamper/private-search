@@ -168,7 +168,58 @@ characters. Keep both private. The engine bridge disables upstream logging to
 avoid leaking search terms through exception URLs; it returns generic failures.
 Rust access-log and reverse-proxy privacy caveats in the root README still apply.
 
-## Automatic updates
+## Runtime source updates without rebuilding Rust
+
+Mount a reviewed upstream tar archive and pin its SHA-256 with
+`SEARXNG_SOURCE_ARCHIVE` and `SEARXNG_SOURCE_SHA256`. Restart the container to
+activate it. The supervisor copies and validates the archive before starting
+either service; it never downloads code or changes the mounted archive.
+Both upstream requirements files must exactly match the bundled versions, and
+both native helper source guards must pass. Dependency changes still require
+an updated image; this path supports engine/parser fixes using existing packages.
+Engine updates do not remove CAPTCHA challenges or IP rate limits.
+
+Create a candidate archive without changing the committed submodule:
+
+```sh
+git -C vendor/searxng fetch --depth=1 origin master
+revision=$(git -C vendor/searxng rev-parse FETCH_HEAD)
+mkdir -p target/engine-updates
+git -C vendor/searxng archive --format=tar \
+  --output="$PWD/target/engine-updates/$revision.tar" "$revision"
+digest=$(sha256sum "target/engine-updates/$revision.tar" | cut -d ' ' -f 1)
+
+# Use the same image digest as production; use a separate candidate data volume.
+docker run --rm --name private-search-candidate -p 127.0.0.1:8081:8080 \
+  -v private-search-candidate:/data \
+  -v "$PWD/target/engine-updates/$revision.tar:/updates/upstream.tar:ro" \
+  -e SEARXNG_SOURCE_ARCHIVE=/updates/upstream.tar \
+  -e SEARXNG_SOURCE_SHA256="$digest" \
+  ghcr.io/legitcamper/private-search:latest
+```
+
+Verify candidate readiness, configured searches, and `/static/source.tar.gz`
+on port 8081 before configuring the same mount and digest in production. Include
+production's engine configuration when testing, keeping secrets outside the archive.
+Pin the tested image digest and retain the previous source archive/digest for rollback.
+To roll back, restore the previous archive and checksum and recreate the container;
+remove both override variables to restore bundled engines. Each activation restarts
+both Python and Rust. Changing archives invalidates result/cursor namespaces;
+restarting the same archive retains its namespace.
+
+The active archive hash is exposed as the authenticated bridge health revision.
+The public source download preserves the image's application source and replaces
+its upstream subtree with the active source, including generated version metadata.
+The image's original `/static/source.tar.gz` must exist; activation fails without it.
+Allow writable state space for the archive copy, extracted source and a new combined
+source archive. Files live in the private state directory `runtime-source`, removed
+on orderly shutdown and reclaimed after a forced restart. A state-directory lock
+prevents concurrent supervisors from deleting an active runtime's files.
+Only mount trusted upstream archives: their Python code runs with service privileges.
+
+Less setup: deploy the tested `edge` image described below; no source mount needed.
+
+## Automatic image updates
 
 `.github/workflows/build.yaml` runs on PRs, pushes to `main`, manual dispatch,
 and at 00:23, 06:23, 12:23 and 18:23 UTC (scheduled runs may be delayed).
@@ -217,6 +268,7 @@ export PYTHONPATH="$PWD/target/searxng-runtime:$PWD/vendor/searxng"
 export SEARXNG_REVISION="$(git -C vendor/searxng rev-parse HEAD)"
 "$PYO3_PYTHON" benchmarks/searxng/test_native.py --native-dir target/searxng-runtime
 "$PYO3_PYTHON" searxng/test_config.py
+"$PYO3_PYTHON" searxng/test_source_update.py
 "$PYO3_PYTHON" searxng/test_supervisor.py
 "$PYO3_PYTHON" searxng/test_runtime.py
 node --test 'private-search/static/*.test.js'
@@ -231,6 +283,9 @@ native scanner/converter calls, Flask-Babel engine translations, shared DuckDuck
 pagination, expired-cursor recovery, malformed/oversized inputs, upstream timeouts,
 empty/error responses, Rust warm-cache and cursor persistence across restarts,
 token rotation, configuration invalidation, child crashes and failed startup.
+It also changes a real engine parser through a pinned runtime archive, checks
+the served source, rejects a bad checksum, verifies cache/cursor isolation and
+rolls back to bundled engines using the same Rust/native binaries.
 The Linux supervisor check also verifies orphan cleanup and forced shutdown after
 the ten-second grace period. Both checks run during image builds and against the
 final installed non-root image in CI. No live
