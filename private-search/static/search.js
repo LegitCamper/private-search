@@ -264,6 +264,8 @@ async function streamResults(query) {
 
     parser.on("frame", (frame) => {
       if (receivedTerminal) return;
+      // Transport heartbeats are comments, not search progress.
+      resetIdleTimer();
       currentPageReducer.processFrame(frame);
 
       // Meta identifies the exact order being read. Keep it immediately so a
@@ -292,8 +294,8 @@ async function streamResults(query) {
             currentPageOrderToken = action.activeOrderId ?? currentPageOrderToken;
             if (action.hasMore) {
               stopPolling();
+              dropUnfilledSkeletons();
               if (lastBatchSize === 0) {
-                dropUnfilledSkeletons();
                 // Removing placeholders exposes the sentinel again; do not
                 // automatically request the same empty window on every layout.
                 stopWatchingForEnd();
@@ -318,7 +320,6 @@ async function streamResults(query) {
     while (!receivedTerminal) {
       const { done, value } = await reader.read();
       if (done) break;
-      resetIdleTimer();
       parser.feed(decoder.decode(value, { stream: true }));
     }
 

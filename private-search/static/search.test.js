@@ -219,6 +219,23 @@ test("empty windows with hasMore stop scroll requests on initial load and pagina
   }
 });
 
+test("short completed pages remove remaining placeholders while keeping rendered results", async () => {
+  const page = harness(async () => response([
+    ["results", { entries: [{ position: 0, result: { url: "https://example.com/item", title: "Result" } }] }],
+    ["done", { nextCursor: 1, hasMore: true }],
+  ]));
+  page.dispatch("DOMContentLoaded");
+  await new Promise(setImmediate);
+  const placeholders = page.created.filter(el => el.className === "result-skeleton");
+  assert.equal(placeholders.length, 9);
+  assert.ok(placeholders.every(el => el.removed));
+  const results = page.created.filter(el => el.className === "result");
+  assert.equal(results.length, 1);
+  assert.ok(!results[0].removed);
+  assert.equal(page.app.state().batchLoading, false);
+  assert.equal(page.elements.get("load-more").hidden, false);
+});
+
 test("expired order stops retries and offers restart instead", async () => {
   const page = harness(async () => ({
     ok: false, status: 400, headers: new Headers(),
@@ -379,4 +396,27 @@ test("stalled connection aborts and schedules retry instead of loading forever",
   await pending;
   assert.equal(page.app.state().batchLoading, false);
   assert.equal([...page.timers.values()][0].delay, 1000);
+});
+
+test("SSE heartbeats cannot keep a stalled search alive indefinitely", async () => {
+  let stream;
+  const page = harness(async (_url, { signal }) => ({
+    ok: true,
+    body: new ReadableStream({ start(controller) {
+      stream = controller;
+      signal.addEventListener("abort", () => controller.error(new Error("aborted")));
+    } }),
+  }));
+  const pending = page.app.startPolling("testing");
+  await new Promise(setImmediate);
+  const deadline = [...page.timers.keys()][0];
+  page.elapse(30000);
+  stream.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
+  await new Promise(setImmediate);
+  assert.ok(page.timers.has(deadline), "heartbeat must not reset the progress deadline");
+  await page.tick();
+  await pending;
+  assert.equal(page.app.state().batchLoading, false);
+  assert.equal([...page.timers.values()][0].delay, 1000);
+  assert.equal(page.elements.get("query-error-banner").hidden, false);
 });
