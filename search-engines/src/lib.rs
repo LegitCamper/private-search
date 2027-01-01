@@ -92,6 +92,10 @@ pub enum EngineError {
     ParseError(String),
     QueryRejected(String),
     PaginationExpired(String),
+    Deferred {
+        message: String,
+        retry_after: Duration,
+    },
     Timeout, // engine timeout
     // A captcha or rate limit calls for backoff, while a missing results
     // marker on a healthy 200 means our selectors are stale and need a code
@@ -134,6 +138,7 @@ impl std::fmt::Display for EngineError {
             EngineError::ParseError(e) => write!(f, "parse error: {e}"),
             EngineError::QueryRejected(e) => write!(f, "query rejected: {e}"),
             EngineError::PaginationExpired(e) => write!(f, "pagination expired: {e}"),
+            EngineError::Deferred { message, .. } => write!(f, "{message}"),
             EngineError::Timeout => write!(f, "engine timed out"),
             EngineError::Blocked {
                 kind,

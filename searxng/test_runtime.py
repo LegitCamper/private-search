@@ -57,6 +57,11 @@ def main():
             query = params.get("q", params.get("query", [""]))[0]
             requests.append((parsed.path, params))
             cookies.append((query, self.headers.get("Cookie", "")))
+            if query.startswith("temporary-limit-") and parsed.path == "/search" and sum(
+                path == "/search" and entry.get("q") == [query] for path, entry in requests
+            ) == 1:
+                self.send_error(429)
+                return
             if query == "provider-failure" or (query == "partial-failure" and parsed.path == "/github"):
                 self.send_error(503)
                 return
@@ -83,7 +88,7 @@ def main():
             elif parsed.path.startswith("/hackernews/"):
                 body = (FIXTURES / "sites/hackernews.json").read_bytes()
             elif parsed.path == "/github":
-                body = b"{" if query == "malformed-provider" else b'{"items":[]}' if query == "empty" else (FIXTURES / "sites/github.json").read_bytes()
+                body = b"{" if query == "malformed-provider" else b'{"items":[]}' if query == "empty" or query.startswith("temporary-limit-") else (FIXTURES / "sites/github.json").read_bytes()
             else:
                 filename = "images_p0.html" if parsed.path == "/images" else "search_p1.html" if params.get("offset") == ["1"] else "search_p0.html"
                 body = (FIXTURES / "brave" / filename).read_bytes()
@@ -123,6 +128,7 @@ def main():
             "programming": ["brave"], "images": ["brave.images", "wikicommons.images"],
             "news": ["github"], "science": ["brave"], "books": ["github"],
             "docs": ["github"], "photos": ["brave.images"],
+            "recovery": ["brave", "github"],
         }
         config = '[search]\nlanguage = "all"\nlanguages = ["all", "en", "de"]\nsafe_search = 1\n'
         for name, names in profiles.items():
@@ -335,11 +341,41 @@ def main():
             before = len(requests)
             assert fetch(query_url)[0] == 200
             assert len(requests) > before, "changed config reused old Rust namespace"
-            assert fetch(frontend + "/query?tab=general&query=partial-failure&start=0&count=5")[0] == 200
             assert search("github", query="malformed-provider")[0] == 502
+            assert fetch(frontend + "/query?tab=general&query=partial-failure&start=0&count=5")[0] == 200
             assert search("brave", query="provider-timeout")[0] == 504
             assert search("brave", query="provider-failure")[0] >= 500
             assert fetch(frontend + "/query?tab=tech&query=provider-failure&start=0&count=5")[0] >= 500
+            supervisor.send_signal(signal.SIGTERM)
+            assert supervisor.wait(timeout=15) == 0
+            stopped()
+            # Short deadlines apply only to this owned fixture provider.
+            settings["search"] = {"suspended_times": {"SearxEngineTooManyRequests": 2}}
+            (work / "settings.yml").write_text(json.dumps(settings))
+            environment.update(SEARXNG_WORKERS="1", ENGINE_COOLDOWN_BASE_SECS="1",
+                               ENGINE_COOLDOWN_MAX_SECS="4", ENGINE_REQUEST_INTERVAL_SECS="0")
+            supervisor = start()
+            ready()
+            for seeded in (True, False):
+                query = "temporary-limit-suspended" if seeded else "temporary-limit-fresh"
+                if seeded:
+                    status, body = search("brave", query=query)
+                    assert status == 502 and json.loads(body)["code"] == "rate_limited"
+                endpoint = frontend + f"/query?tab=recovery&query={query}&start=0&count=5"
+                with OPENER.open(endpoint.replace("/query?", "/query/stream?")) as response:
+                    events = [json.loads(line[5:]) for line in response.read().decode().splitlines()
+                              if line.startswith("data:")]
+                report = next(event for event in events if event.get("engine") == "brave")
+                assert report["status"]["status"] == ("cooling_down" if seeded else "failed"), report
+                assert 0 < report["retryAfterMs"] <= 2100, report
+                assert events[-1]["retryAfterMs"] > 0, events[-1]
+                before = len(requests)
+                assert fetch(endpoint)[0] == 503
+                assert len(requests) == before, "cooldown contacted a suspended provider"
+                time.sleep(2.1)
+                status, result = fetch(endpoint)
+                assert status == 200 and result["Recovery"]["results"], (status, result)
+                assert len(requests) > before, "empty cache prevented recovery"
             supervisor.send_signal(signal.SIGTERM)
             assert supervisor.wait(timeout=15) == 0
             stopped()

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import secrets
@@ -96,6 +97,15 @@ def health():
     ), 503 if pending else 200
 
 
+def unavailable(code, status, retry_after=0):
+    response = jsonify(error="search source unavailable", code=code)
+    response.status_code = status
+    response.headers["X-Search-Error"] = code
+    if retry_after > 0:
+        response.headers["Retry-After"] = str(math.ceil(retry_after))
+    return response
+
+
 @app.post("/search")
 def search():
     values = request.get_json(silent=True)
@@ -122,13 +132,13 @@ def search():
     if engine not in ALLOWED[kind]:
         return jsonify(error="engine category mismatch"), 400
     if engine not in PROCESSORS:
-        return jsonify(error="engine unavailable"), 503
+        return unavailable("busy", 503, 5)
     module = engines[engine]
     maximum = module.max_page or searx.settings["search"]["max_page"]
     if page > 1 and (not module.paging or (maximum and page > maximum)):
         return jsonify(results=[], exhausted=True)
     if not SLOTS.acquire(blocking=False):
-        return jsonify(error="busy"), 503
+        return unavailable("busy", 503, 5)
     try:
         category = "images" if kind == "images" else module.categories[0]
         cursor_identity = [os.environ.get("SEARXNG_CACHE_EPOCH", ""), engine, kind, query, language, safesearch, time_range]
@@ -146,8 +156,20 @@ def search():
         result = searcher.result_container
         if result.unresponsive_engines:
             errors = {entry.error_type for entry in result.unresponsive_engines}
-            status = 504 if "timeout" in errors else 502
-            return jsonify(error="upstream engine failed"), status
+            state = PROCESSORS[engine].suspended_status
+            with state.lock:
+                retry_after = max(0, state.suspend_end_time - time.perf_counter())
+            if all(entry.suspended for entry in result.unresponsive_engines):
+                return unavailable("suspended", 503, max(1, retry_after))
+            for exception, code in (
+                ("SearxEngineCaptchaException", "captcha"),
+                ("SearxEngineTooManyRequestsException", "rate_limited"),
+                ("SearxEngineAccessDeniedException", "access_denied"),
+            ):
+                if "searx.exceptions." + exception in errors:
+                    return unavailable(code, 502, retry_after)
+            return unavailable("timeout" if "timeout" in errors else "upstream_error",
+                               504 if "timeout" in errors else 502, retry_after)
         rows = []
         ordered = result.get_ordered_results()
         for entry in ordered:

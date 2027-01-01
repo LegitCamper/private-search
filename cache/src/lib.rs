@@ -167,8 +167,11 @@ pub enum EngineOutcome {
         retry_after: Duration,
     },
     TimedOut,
-    /// Not an upstream failure; preserve progress without starting a cooldown.
-    Deferred(String),
+    /// Preserve progress and honor a temporary pause without increasing failures.
+    Deferred {
+        message: String,
+        retry_after: Duration,
+    },
     PaginationExpired(String),
 }
 
@@ -864,7 +867,10 @@ async fn run_build<R: CacheableRow>(params: RunBuildParams<R>) {
                     }
                     Err(message) => {
                         started = std::time::Instant::now();
-                        Err(EngineOutcome::Deferred(message))
+                        Err(EngineOutcome::Deferred {
+                            message,
+                            retry_after: Duration::ZERO,
+                        })
                     }
                 };
                 src.record_outcome(
@@ -1974,6 +1980,64 @@ mod test {
                 .unwrap();
             assert_eq!(result.rows.len(), rows.len() + 1);
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_source_recovers_without_expiring_an_empty_cached_order() {
+        struct RecoveringSource(AtomicUsize);
+        #[async_trait]
+        impl EngineSource<TestRow> for RecoveringSource {
+            fn name(&self) -> &'static str {
+                "recovering"
+            }
+            async fn fetch_page(
+                &self,
+                _: &str,
+                start: usize,
+            ) -> Result<Vec<TestRow>, EngineOutcome> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(EngineOutcome::Deferred {
+                        message: "temporarily suspended".into(),
+                        retry_after: Duration::from_secs(2),
+                    });
+                }
+                Ok(if start == 0 {
+                    vec![row("recovered")]
+                } else {
+                    vec![]
+                })
+            }
+        }
+        let cache = test_cache().await;
+        let empty = ScriptedSource::new("empty", vec![vec![]]);
+        let recovering = Arc::new(RecoveringSource(AtomicUsize::new(0)));
+        let sources: Vec<Arc<dyn EngineSource<TestRow>>> = vec![empty.clone(), recovering.clone()];
+        let first = cache
+            .get_or_extend("recover", &sources, 0, 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(first.rows.is_empty());
+        assert!(first.has_more);
+        // A cooldown temporarily omits the source, then the same source returns.
+        let cooling = cache
+            .get_or_extend(
+                "recover",
+                &one_source(empty.clone()),
+                0,
+                10,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert!(cooling.rows.is_empty());
+        assert_eq!(recovering.0.load(Ordering::SeqCst), 1);
+        let recovered = cache
+            .get_or_extend("recover", &sources, 0, 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(recovered.rows.len(), 1);
+        assert_eq!(recovered.rows[0].value.url(), "recovered");
+        assert_eq!(empty.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

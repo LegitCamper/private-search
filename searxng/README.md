@@ -29,7 +29,19 @@ The bridge expires cursors before the bundled DuckDuckGo token's one-hour
 lifetime, so old sessions replay instead of failing with a missing-token error.
 Custom engines with shorter-lived tokens may require a shorter cursor lifetime;
 upstream engine-internal caches still own their own expiration policies.
-The existing Rust cooldowns remain active; default Brave web/image requests share
+The bridge reports fixed failure categories (CAPTCHA, rate limit, access denial,
+timeout) without exposing provider exception text or queries. Provider suspension
+deadlines reach Rust through `Retry-After`; waiting on an existing suspension or
+a busy worker does not increase the failure streak. A failed or deferred request
+does not mark that engine's query exhausted: the same cached search can recover
+after the deadline without deleting its cache. Genuine empty results still cache
+until normal expiry. Empty windows with unavailable sources return a retryable
+stream error (HTTP 503 for `/query`) rather than claiming a successful empty search;
+the frontend can retry after the reported deadline. Provider blocks can outlast
+the Rust backoff; reducing the backoff does not remove them. Use a supported API engine in upstream settings
+when reliable general-web coverage is required.
+
+The existing Rust cooldowns remain active; default Brave web/image/news requests share
 the same pacing gate. Custom upstream names do not automatically share that gate.
 
 No upstream UI, answerers, plugins, bang interpretation, interactive preferences

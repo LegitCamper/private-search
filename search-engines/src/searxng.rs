@@ -1,6 +1,7 @@
 use crate::search_config::{Category, SearchConfig, SearchOptions};
 use crate::{
-    EngineError, EngineInfo, ImageEngine, ImagePage, RawImage, RawResult, ResultPage, SearchEngine,
+    BlockKind, EngineError, EngineInfo, ImageEngine, ImagePage, RawImage, RawResult, ResultPage,
+    SearchEngine,
 };
 use async_trait::async_trait;
 use reqwest::{Client, Url, header, redirect::Policy};
@@ -157,6 +158,51 @@ impl Searxng {
             return Err(EngineError::PaginationExpired(
                 "SearXNG pagination expired".into(),
             ));
+        }
+        if response.status().is_client_error() || response.status().is_server_error() {
+            let retry_after = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u32>().ok())
+                .map(|seconds| Duration::from_secs(seconds.into()));
+            // Only fixed bridge codes are public; error bodies may contain query text.
+            let code = response
+                .headers()
+                .get("X-Search-Error")
+                .and_then(|value| value.to_str().ok());
+            if matches!(code, Some("busy" | "suspended")) {
+                return Err(EngineError::Deferred {
+                    message: if code == Some("busy") {
+                        "SearXNG worker busy"
+                    } else {
+                        "SearXNG engine suspended"
+                    }
+                    .into(),
+                    retry_after: retry_after.unwrap_or(Duration::from_secs(5)),
+                });
+            }
+            let kind = match code {
+                Some("captcha") => Some(BlockKind::Captcha),
+                Some("rate_limited") => Some(BlockKind::RateLimited),
+                Some("access_denied") => Some(BlockKind::AccessDenied),
+                Some("upstream_error") => Some(BlockKind::ServerError),
+                Some("timeout") if retry_after.is_some() => Some(BlockKind::ServerError),
+                Some("timeout") => return Err(EngineError::Timeout),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                return Err(EngineError::Blocked {
+                    kind,
+                    retry_after,
+                    detail: if code == Some("timeout") {
+                        "SearXNG upstream timed out"
+                    } else {
+                        "SearXNG upstream request refused or failed"
+                    }
+                    .into(),
+                });
+            }
         }
         let mut response = response
             .error_for_status()
@@ -346,6 +392,42 @@ mod tests {
                 r#"{"results":[{"url":"https://example.org/","title":"hit","description":"text"}],"exhausted":false}"#,
             ),
             ("502 Bad Gateway", "private-query"),
+            (
+                "502 Bad Gateway\r\nX-Search-Error: rate_limited\r\nRetry-After: 180",
+                "private-query",
+            ),
+            (
+                "502 Bad Gateway\r\nX-Search-Error: captcha",
+                "private-query",
+            ),
+            (
+                "502 Bad Gateway\r\nX-Search-Error: access_denied",
+                "private-query",
+            ),
+            (
+                "503 Service Unavailable\r\nX-Search-Error: suspended\r\nRetry-After: 3600",
+                "private-query",
+            ),
+            (
+                "503 Service Unavailable\r\nX-Search-Error: busy\r\nRetry-After: 5",
+                "private-query",
+            ),
+            (
+                "503 Service Unavailable\r\nX-Search-Error: busy\r\nRetry-After: invalid",
+                "private-query",
+            ),
+            (
+                "504 Gateway Timeout\r\nX-Search-Error: timeout",
+                "private-query",
+            ),
+            (
+                "504 Gateway Timeout\r\nX-Search-Error: timeout\r\nRetry-After: 3600",
+                "private-query",
+            ),
+            (
+                "502 Bad Gateway\r\nX-Search-Error: private-query",
+                "private-query",
+            ),
             ("409 Conflict", "private-query"),
             ("301 Moved Permanently", "private-query"),
             ("204 No Content", ""),
@@ -403,7 +485,46 @@ mod tests {
             } else if body.starts_with('{') {
                 assert_eq!(result.unwrap().results.len(), 1);
             } else {
-                assert!(!result.err().unwrap().to_string().contains("private-query"));
+                let error = result.err().unwrap();
+                assert!(!error.to_string().contains("private-query"));
+                if status.contains("rate_limited") {
+                    assert!(matches!(error, EngineError::Blocked {
+                        kind: BlockKind::RateLimited, retry_after: Some(delay), ..
+                    } if delay == Duration::from_secs(180)));
+                } else if status.contains("captcha") {
+                    assert!(matches!(
+                        error,
+                        EngineError::Blocked {
+                            kind: BlockKind::Captcha,
+                            ..
+                        }
+                    ));
+                } else if status.contains("access_denied") {
+                    assert!(matches!(
+                        error,
+                        EngineError::Blocked {
+                            kind: BlockKind::AccessDenied,
+                            ..
+                        }
+                    ));
+                } else if status.contains("suspended") || status.contains("busy") {
+                    let expected = if status.contains("suspended") {
+                        3600
+                    } else {
+                        5
+                    };
+                    assert!(matches!(error, EngineError::Deferred { retry_after, .. }
+                        if retry_after == Duration::from_secs(expected)));
+                } else if status.contains("X-Search-Error: timeout") {
+                    if status.contains("Retry-After") {
+                        assert!(
+                            matches!(error, EngineError::Blocked { retry_after: Some(delay), .. }
+                            if delay == Duration::from_secs(3600))
+                        );
+                    } else {
+                        assert!(matches!(error, EngineError::Timeout));
+                    }
+                }
             }
             server.await.unwrap();
         }

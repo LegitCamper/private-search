@@ -171,7 +171,7 @@ async fn wait_for_engine(engine: &'static str) -> Result<(), String> {
         ));
     }
     let gate = match engine {
-        "Brave" | "brave" | "brave.images" => &BRAVE,
+        "Brave" | "brave" | "brave.images" | "brave.news" => &BRAVE,
         "DuckDuckGo" | "duckduckgo" | "duckduckgo images" => &DUCKDUCKGO,
         "Wiby" | "wiby" => &WIBY,
         "Wikimedia Commons" | "wikicommons.images" => &COMMONS,
@@ -320,6 +320,8 @@ pub enum FetchError {
     /// expected, self-healing behavior (the cooldown doing its job), not a
     /// fault.
     AllEnginesCoolingDown,
+    /// Healthy sources returned nothing while other sources are unavailable.
+    SourcesUnavailable,
 }
 
 impl FetchError {
@@ -334,6 +336,10 @@ impl fmt::Display for FetchError {
             FetchError::Cache(e) => write!(f, "cache error: {e}"),
             FetchError::AllEnginesFailed => write!(f, "all engines failed"),
             FetchError::AllEnginesCoolingDown => write!(f, "all engines cooling down"),
+            FetchError::SourcesUnavailable => write!(
+                f,
+                "no results while search sources are temporarily unavailable"
+            ),
         }
     }
 }
@@ -366,9 +372,8 @@ impl From<&EngineOutcome> for EngineStatus {
             EngineOutcome::Failed(msg) => EngineStatus::Failed(msg.clone()),
             EngineOutcome::QueryRejected(msg) => EngineStatus::Failed(msg.clone()),
             EngineOutcome::Blocked { message, .. } => EngineStatus::Failed(message.clone()),
-            EngineOutcome::Deferred(msg) | EngineOutcome::PaginationExpired(msg) => {
-                EngineStatus::CoolingDown(msg.clone())
-            }
+            EngineOutcome::Deferred { message: msg, .. }
+            | EngineOutcome::PaginationExpired(msg) => EngineStatus::CoolingDown(msg.clone()),
         }
     }
 }
@@ -687,6 +692,13 @@ struct TextSource<E> {
 
 fn source_error(error: search_engines::EngineError) -> EngineOutcome {
     match error {
+        search_engines::EngineError::Deferred {
+            message,
+            retry_after,
+        } => EngineOutcome::Deferred {
+            message,
+            retry_after,
+        },
         search_engines::EngineError::QueryRejected(message) => {
             EngineOutcome::QueryRejected(message)
         }
@@ -719,9 +731,20 @@ fn record_source_outcome(engine: &'static str, started: Instant, outcome: &Engin
             record_failure_with_retry(engine, *retry_after)
         }
         EngineOutcome::Failed(_) | EngineOutcome::TimedOut => record_failure(engine),
-        EngineOutcome::Deferred(_)
-        | EngineOutcome::PaginationExpired(_)
-        | EngineOutcome::QueryRejected(_) => {}
+        EngineOutcome::Deferred { retry_after, .. } => {
+            if !retry_after.is_zero() {
+                let now = Instant::now();
+                let mut states = cooldowns().lock().unwrap();
+                let state = states.entry(engine).or_insert(CooldownState {
+                    consecutive_failures: 0,
+                    cooling_until: None,
+                    failed_at: now,
+                });
+                state.failed_at = now;
+                state.cooling_until = state.cooling_until.max(now.checked_add(*retry_after));
+            }
+        }
+        EngineOutcome::PaginationExpired(_) | EngineOutcome::QueryRejected(_) => {}
     }
 }
 
@@ -1282,6 +1305,26 @@ fn all_contacted_engines_failed(outcomes: &[(String, EngineOutcome)]) -> bool {
             .all(|(_, o)| !matches!(o, EngineOutcome::Ok))
 }
 
+fn empty_window_error(
+    usable_is_empty: bool,
+    has_cooling: bool,
+    outcomes: &[(String, EngineOutcome)],
+) -> Option<FetchError> {
+    if usable_is_empty {
+        Some(FetchError::AllEnginesCoolingDown)
+    } else if all_contacted_engines_failed(outcomes) {
+        Some(FetchError::AllEnginesFailed)
+    } else if has_cooling
+        || outcomes.iter().any(|(_, outcome)| {
+            !matches!(outcome, EngineOutcome::Ok | EngineOutcome::QueryRejected(_))
+        })
+    {
+        Some(FetchError::SourcesUnavailable)
+    } else {
+        None
+    }
+}
+
 /// Splits `engines` into those usable right now and those still cooling
 /// down (paired with their remaining cooldown). Shared by
 /// `SearchBuilder`/`ImageSearchBuilder` since the cooldown registry is keyed
@@ -1321,7 +1364,7 @@ fn record_outcomes<E: Copy>(
                 EngineOutcome::Blocked { retry_after, .. } => {
                     record_failure_with_retry(name, *retry_after)
                 }
-                EngineOutcome::Deferred(_)
+                EngineOutcome::Deferred { .. }
                 | EngineOutcome::PaginationExpired(_)
                 | EngineOutcome::QueryRejected(_) => {}
             }
@@ -1494,13 +1537,12 @@ impl StreamAccumulator {
         if self.any_results {
             return None;
         }
-        if usable_is_empty {
-            Some(FetchError::AllEnginesCoolingDown.to_string())
-        } else if all_contacted_engines_failed(&self.outcomes) {
-            Some(FetchError::AllEnginesFailed.to_string())
-        } else {
-            None
-        }
+        empty_window_error(
+            usable_is_empty,
+            self.temporarily_unavailable,
+            &self.outcomes,
+        )
+        .map(|error| error.to_string())
     }
 }
 
@@ -1783,13 +1825,14 @@ impl SearchBuilder {
             .get_or_extend(&self.query, &sources, self.start, self.count, self.timeout)
             .await?;
 
-        if extend.rows.is_empty() {
-            if usable.is_empty() {
-                return Err(FetchError::AllEnginesCoolingDown);
-            }
-            if all_contacted_engines_failed(&extend.engine_outcomes) {
-                return Err(FetchError::AllEnginesFailed);
-            }
+        if extend.rows.is_empty()
+            && let Some(error) = empty_window_error(
+                usable.is_empty(),
+                !cooling.is_empty(),
+                &extend.engine_outcomes,
+            )
+        {
+            return Err(error);
         }
 
         let reports = build_reports(
@@ -1989,13 +2032,14 @@ impl ImageSearchBuilder {
             .get_or_extend(&self.query, &sources, self.start, self.count, self.timeout)
             .await?;
 
-        if extend.rows.is_empty() {
-            if usable.is_empty() {
-                return Err(FetchError::AllEnginesCoolingDown);
-            }
-            if all_contacted_engines_failed(&extend.engine_outcomes) {
-                return Err(FetchError::AllEnginesFailed);
-            }
+        if extend.rows.is_empty()
+            && let Some(error) = empty_window_error(
+                usable.is_empty(),
+                !cooling.is_empty(),
+                &extend.engine_outcomes,
+            )
+        {
+            return Err(error);
         }
 
         let reports = build_reports(
@@ -2111,6 +2155,79 @@ mod test {
         assert!(matches!(outcome, EngineOutcome::PaginationExpired(_)));
         record_outcomes(&[name], |name| name, &[(name.into(), outcome)]);
         assert!(cooldown_remaining(name).is_none());
+    }
+
+    #[test]
+    fn temporary_deferrals_honor_deadlines_without_escalating_failures() {
+        for (name, seconds) in [("busy-recovery-test", 5), ("suspended-recovery-test", 3600)] {
+            let outcome = source_error(search_engines::EngineError::Deferred {
+                message: "temporarily unavailable".into(),
+                retry_after: Duration::from_secs(seconds),
+            });
+            for _ in 0..8 {
+                record_source_outcome(name, Instant::now(), &outcome);
+            }
+            assert_eq!(cooldowns().lock().unwrap()[name].consecutive_failures, 0);
+            let remaining = cooldown_remaining(name).unwrap();
+            assert!(remaining <= Duration::from_secs(seconds));
+            assert!(remaining > Duration::from_secs(seconds - 1));
+            assert!(matches!(
+                EngineStatus::from(&outcome),
+                EngineStatus::CoolingDown(_)
+            ));
+            cooldowns()
+                .lock()
+                .unwrap()
+                .get_mut(name)
+                .unwrap()
+                .cooling_until = Some(Instant::now());
+            assert!(cooldown_remaining(name).is_none());
+            record_source_outcome(name, Instant::now(), &EngineOutcome::Ok);
+            assert!(!cooldowns().lock().unwrap().contains_key(name));
+            record_failure(name);
+            assert_eq!(cooldowns().lock().unwrap()[name].consecutive_failures, 1);
+            record_success(name);
+        }
+    }
+
+    #[test]
+    fn empty_healthy_sources_do_not_hide_unavailable_sources() {
+        let healthy = ("empty".into(), EngineOutcome::Ok);
+        assert!(matches!(
+            empty_window_error(false, true, &[]),
+            Some(FetchError::SourcesUnavailable)
+        ));
+        assert!(matches!(
+            empty_window_error(
+                false,
+                false,
+                &[
+                    healthy.clone(),
+                    (
+                        "busy".into(),
+                        EngineOutcome::Deferred {
+                            message: "busy".into(),
+                            retry_after: Duration::from_secs(5),
+                        }
+                    ),
+                ]
+            ),
+            Some(FetchError::SourcesUnavailable)
+        ));
+        assert!(
+            empty_window_error(
+                false,
+                false,
+                &[
+                    healthy,
+                    (
+                        "rejected".into(),
+                        EngineOutcome::QueryRejected("invalid".into())
+                    ),
+                ]
+            )
+            .is_none()
+        );
     }
 
     #[test]

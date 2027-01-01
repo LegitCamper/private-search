@@ -376,7 +376,9 @@ fn map_fetch_error(e: FetchError, tab: &str, _query: &str) -> (Status, Json<ApiE
         match &e {
             FetchError::Cache(_) => Status::InternalServerError,
             FetchError::AllEnginesFailed => Status::BadGateway,
-            FetchError::AllEnginesCoolingDown => Status::ServiceUnavailable,
+            FetchError::AllEnginesCoolingDown | FetchError::SourcesUnavailable => {
+                Status::ServiceUnavailable
+            }
         }
     };
     match &e {
@@ -393,6 +395,9 @@ fn map_fetch_error(e: FetchError, tab: &str, _query: &str) -> (Status, Json<ApiE
         FetchError::AllEnginesCoolingDown => {
             log::warn!("all engines cooling down: tab={tab}")
         }
+        FetchError::SourcesUnavailable => {
+            log::warn!("no results while sources are unavailable: tab={tab}")
+        }
     }
     let message = match &e {
         FetchError::Cache(_) if e.is_unknown_order() => "unknown or expired order token",
@@ -400,6 +405,9 @@ fn map_fetch_error(e: FetchError, tab: &str, _query: &str) -> (Status, Json<ApiE
         FetchError::AllEnginesFailed => "all search engines failed or timed out",
         FetchError::AllEnginesCoolingDown => {
             "all search engines are temporarily paused after recent failures"
+        }
+        FetchError::SourcesUnavailable => {
+            "no results while search sources are temporarily unavailable"
         }
     };
     api_error(status, message)
