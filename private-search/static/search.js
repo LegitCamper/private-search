@@ -22,7 +22,7 @@ const numSearchSkels = 10;
 // fill.
 const numImageSkels = 25;
 
-const CONSECUTIVE_FAILURES_BEFORE_BANNER = 3;
+const MAX_CONSECUTIVE_FAILURES = 3;
 const STREAM_IDLE_TIMEOUT_MS = 45000;
 
 // How close to the end of the results the user has to get before the next page
@@ -107,6 +107,8 @@ addEventListener("DOMContentLoaded", (event) => {
   document.getElementById("retry-search").addEventListener("click", () => {
     if (batchLoading || Date.now() < retryAt) return;
     clearRetry();
+    consecutiveFailures = 0;
+    setErrorBanner(null);
     polling = true;
     streamResults(get_query());
   });
@@ -154,10 +156,19 @@ function scheduleRetry(query, status, message, retryAfterMs = 0) {
     updateControls();
     return;
   }
+  if (status === 429) message = "Search rate limit reached (HTTP 429)";
   onPollFailure(message);
-  const delay = Math.max(retryDelayMs(status, consecutiveFailures), retryAfterMs);
+  dropUnfilledSkeletons();
+  // The server's rate-limit window is 60s when Retry-After is absent.
+  const delay = Math.max(retryDelayMs(status, consecutiveFailures),
+    retryAfterMs || (status === 429 ? 60000 : 0));
   retryAt = Date.now() + delay;
-  armRetry(query);
+  if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+    polling = false;
+    stopWatchingForEnd();
+  } else {
+    armRetry(query);
+  }
   updateControls();
 }
 
@@ -187,10 +198,6 @@ async function describeError(res) {
   return `HTTP ${res.status}`;
 }
 
-// Shows/hides a small persistent banner once a poll has failed several times
-// in a row — a single blip isn't worth alarming the user over (retries are
-// cheap; results are already heavily cached), but silently retrying forever
-// with zero feedback looks like the page is just broken.
 function setErrorBanner(message) {
   const banner = document.getElementById("query-error-banner");
   if (!banner) return;
@@ -200,10 +207,10 @@ function setErrorBanner(message) {
 
 function onPollFailure(message) {
   consecutiveFailures += 1;
-  console.warn(`Query failed (${message}), retrying...`);
-  if (consecutiveFailures >= CONSECUTIVE_FAILURES_BEFORE_BANNER) {
-    setErrorBanner(`Search is having trouble responding (${message}) — still retrying…`);
-  }
+  const paused = consecutiveFailures >= MAX_CONSECUTIVE_FAILURES;
+  setErrorBanner(`${message}. ${paused
+    ? "Automatic retries paused. Use Retry search when available."
+    : "Waiting before retrying."}`);
 }
 
 function onPollSuccess() {
@@ -285,8 +292,17 @@ async function streamResults(query) {
             currentPageOrderToken = action.activeOrderId ?? currentPageOrderToken;
             if (action.hasMore) {
               stopPolling();
-              if (lastBatchSize === 0) dropUnfilledSkeletons();
-              watchForEnd();
+              if (lastBatchSize === 0) {
+                dropUnfilledSkeletons();
+                // Removing placeholders exposes the sentinel again; do not
+                // automatically request the same empty window on every layout.
+                stopWatchingForEnd();
+                if (renderedCount === 0) {
+                  setErrorBanner("No results available yet. Check Search engines for source status or try another query.");
+                }
+              } else {
+                watchForEnd();
+              }
             } else {
               finishSearch();
             }
@@ -325,7 +341,7 @@ async function streamResults(query) {
     requestController = null;
     batchLoading = false;
     updateControls();
-    if (receivedTerminal && !polling && !pageSuspended && !resumeSearch) scheduleContinue();
+    if (receivedTerminal && !polling && retryAt === 0 && !pageSuspended && !resumeSearch) scheduleContinue();
     resumeInterruptedSearch();
   }
 }
@@ -587,7 +603,7 @@ function stopWatchingForEnd() {
 }
 
 function loadNextPage() {
-  if (pageSuspended) return;
+  if (pageSuspended || retryAt !== 0) return;
   // `polling` covers the initial request and retries as well as scroll-
   // initiated ones. Do not append placeholders while any of those is still
   // active: a slow initial response used to let every scroll event add
@@ -609,7 +625,7 @@ function updateControls() {
   const more = document.getElementById("load-more");
   const retry = document.getElementById("retry-search");
   if (!more || !retry) return;
-  more.hidden = !hasMoreResults || polling;
+  more.hidden = !hasMoreResults || polling || retryAt !== 0;
   more.disabled = batchLoading;
   retry.hidden = retryAt === 0;
   retry.disabled = batchLoading || Date.now() < retryAt;
@@ -618,6 +634,7 @@ function updateControls() {
     : "Retry search";
   document.getElementById("search-progress").textContent = batchLoading
     ? "Loading results..."
+    : retryAt !== 0 ? "Search paused."
     : !polling && hasMoreResults ? "More sources may have results. Load more when ready." : "";
   for (const row of document.querySelectorAll(".engine-status-row")) {
     const deadline = engineRetryAt.get(row.dataset.engine);

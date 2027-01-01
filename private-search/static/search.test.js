@@ -10,13 +10,17 @@ const source = readFileSync(new URL("./search.js", import.meta.url), "utf8")
 function harness(fetch, search = "?q=testing", categories = []) {
   const timers = new Map();
   const elements = new Map();
+  const created = [];
   const listeners = new Map();
+  const observers = new Set();
   let nextTimer = 0;
   let now = Date.now();
   const element = () => ({
     hidden: true, disabled: false, textContent: "", innerHTML: "", dataset: {},
     classList: { add() {}, remove() {} },
-    appendChild() {}, remove() {}, setAttribute() {}, addEventListener() {},
+    listeners: new Map(),
+    appendChild() {}, remove() { this.removed = true; }, setAttribute() {},
+    addEventListener(name, callback) { this.listeners.set(name, callback); },
     querySelector() { return element(); }, querySelectorAll() { return []; },
     getBoundingClientRect() { return { top: 0 }; },
   });
@@ -29,22 +33,28 @@ function harness(fetch, search = "?q=testing", categories = []) {
     Date: class extends Date { static now() { return now; } },
     console: { warn() {} },
     location: { search, href: `https://example.com/search${search}` },
-    window: { innerHeight: 800, location: { search } },
+    window: { innerHeight: 800, location: { search }, scrollTo() {} },
     document: {
       getElementById: lookup, querySelector: lookup,
-      querySelectorAll: () => categories, createElement: element,
+      querySelectorAll: () => categories,
+      createElement() { const el = element(); created.push(el); return el; },
     },
     addEventListener(name, callback) { listeners.set(name, callback); }, setInterval() {},
     setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(timer) { timers.delete(timer); },
-    IntersectionObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe() { observers.add(this); }
+      disconnect() { observers.delete(this); }
+    },
   });
   vm.runInContext(`${source}\n globalThis.app = { startPolling, loadNextPage, renderImageResult, setActiveTab, pageSize,
     state: () => ({ batchLoading, polling, hasMoreResults, consecutiveFailures, retryAt,
       currentPageStart, currentPageOrderToken, lastEventId: currentPageReducer?.lastEventId, seen: seenUrls.size }) };`, context);
   return {
-    app: context.app, elements, timers,
+    app: context.app, elements, timers, created,
     dispatch(name, event = {}) { listeners.get(name)?.(event); },
+    intersect() { for (const observer of observers) observer.callback([{ isIntersecting: true }]); },
     elapse(milliseconds) { now += milliseconds; },
     async tick() {
       const [id, timer] = timers.entries().next().value;
@@ -102,6 +112,57 @@ test("metadata and failed-engine frames do not reset retry backoff", async () =>
   assert.equal(page.app.state().consecutiveFailures, 3);
   assert.equal(page.elements.get("query-error-banner").hidden, false);
   assert.equal(cancelled, 3);
+  assert.equal(page.app.state().polling, false);
+  assert.equal(page.timers.size, 0);
+});
+
+test("HTML 429 clears placeholders, bounds retries, and allows manual recovery after cooldown", async () => {
+  let calls = 0;
+  const page = harness(async () => {
+    calls++;
+    if (calls <= 3) return {
+      ok: false, status: 429, headers: new Headers(),
+      json: async () => { throw new SyntaxError("HTML response"); },
+    };
+    return response([
+      ["results", { entries: [{ position: 0, result: { url: "https://example.com/item", title: "Recovered" } }] }],
+      ["done", { nextCursor: 1, hasMore: false }],
+    ]);
+  });
+  page.dispatch("DOMContentLoaded");
+  await new Promise(setImmediate);
+  const skeletons = page.created.filter(el => el.className === "result-skeleton");
+  assert.equal(skeletons.length, 10);
+  assert.ok(skeletons.every(el => el.removed));
+  const banner = page.elements.get("query-error-banner");
+  const retry = page.elements.get("retry-search");
+  assert.equal(banner.hidden, false);
+  assert.match(banner.textContent, /rate limit reached/);
+  assert.equal(page.elements.get("search-progress").textContent, "Search paused.");
+  assert.equal(await page.tick(), 60000);
+  assert.equal(await page.tick(), 60000);
+  assert.equal(calls, 3);
+  assert.equal(page.timers.size, 0);
+  assert.equal(page.app.state().polling, false);
+  assert.match(banner.textContent, /Automatic retries paused/);
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.disabled, true);
+  assert.equal(page.elements.get("load-more").hidden, true);
+  retry.listeners.get("click")();
+  page.app.loadNextPage();
+  page.dispatch("pagehide", { persisted: true });
+  page.dispatch("pageshow", { persisted: true });
+  assert.equal(calls, 3);
+  assert.equal(page.timers.size, 0);
+  page.elapse(60000);
+  page.app.loadNextPage();
+  assert.equal(calls, 3);
+  retry.listeners.get("click")();
+  await new Promise(setImmediate);
+  assert.equal(calls, 4);
+  assert.equal(page.app.state().seen, 1);
+  assert.equal(page.app.state().consecutiveFailures, 0);
+  assert.equal(banner.hidden, true);
 });
 
 test("done releases loading before continuation without waiting for transport EOF", async () => {
@@ -121,6 +182,41 @@ test("done releases loading before continuation without waiting for transport EO
   assert.equal(calls, 3);
   assert.equal(page.app.state().hasMoreResults, false);
   assert.equal(page.app.state().batchLoading, false);
+});
+
+test("empty windows with hasMore stop scroll requests on initial load and pagination", async () => {
+  for (const firstPageHasResults of [false, true]) {
+    let calls = 0;
+    const page = harness(async () => {
+      calls++;
+      const frames = [];
+      if (firstPageHasResults && calls === 1) frames.push([
+        "results", { entries: [{ position: 0, result: { url: "https://example.com/item", title: "Result" } }] },
+      ]);
+      frames.push(["done", { nextCursor: firstPageHasResults ? 1 : 0, hasMore: true }]);
+      return response(frames);
+    });
+    await page.app.startPolling("testing");
+    if (firstPageHasResults) {
+      page.intersect();
+      await new Promise(setImmediate);
+    } else {
+      assert.match(page.elements.get("query-error-banner").textContent, /No results available/);
+    }
+    const expectedCalls = firstPageHasResults ? 2 : 1;
+    assert.equal(calls, expectedCalls);
+    for (let i = 0; i < 5; i++) {
+      page.intersect();
+      await new Promise(setImmediate);
+    }
+    while (page.timers.size) await page.tick();
+    assert.equal(calls, expectedCalls);
+    assert.equal(page.app.state().batchLoading, false);
+    assert.equal(page.elements.get("load-more").hidden, false);
+    page.app.loadNextPage();
+    await new Promise(setImmediate);
+    assert.equal(calls, expectedCalls + 1);
+  }
 });
 
 test("expired order stops retries and offers restart instead", async () => {
